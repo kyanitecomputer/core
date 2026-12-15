@@ -30,6 +30,8 @@ type Spec struct {
 	// Critical, when true, escalates (fails the supervisor) if this child is
 	// abandoned, instead of merely logging it.
 	Critical bool
+
+	sub *Supervisor // set by AddSupervisor, for Snapshot
 }
 
 // childID is a stable per-supervisor identifier for a child record.
