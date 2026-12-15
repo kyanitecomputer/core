@@ -25,6 +25,7 @@ func TestEnableAuthCalloutBypassConnects(t *testing.T) {
 	opts.NoLog = true
 	// Pure-IPC node: no network listeners, in-process transport only.
 	opts.DontListen = true
+	opts.Websocket.Port = 0
 	if err := EnableAuthCallout(opts, AuthCallout{IssuerPublicKey: issPub, ServicePublicKey: svcPub}); err != nil {
 		t.Fatalf("EnableAuthCallout: %v", err)
 	}
