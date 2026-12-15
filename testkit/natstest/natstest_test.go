@@ -69,8 +69,8 @@ func TestOptions(t *testing.T) {
 			name: "default timeouts",
 			cfg:  Config{},
 			check: func(t *testing.T, o *server.Options) {
-				if o.AuthTimeout != 1 || o.WriteDeadline != 2*time.Second {
-					t.Errorf("AuthTimeout=%v WriteDeadline=%v, want 1 and 2s", o.AuthTimeout, o.WriteDeadline)
+				if o.AuthTimeout != 2 || o.WriteDeadline != 2*time.Second {
+					t.Errorf("AuthTimeout=%v WriteDeadline=%v, want 2 and 2s", o.AuthTimeout, o.WriteDeadline)
 				}
 			},
 		},
@@ -87,7 +87,7 @@ func TestOptions(t *testing.T) {
 			name: "negative timeouts fall back to the defaults",
 			cfg:  Config{AuthTimeout: -1, WriteDeadline: -1},
 			check: func(t *testing.T, o *server.Options) {
-				if o.AuthTimeout != 1 || o.WriteDeadline != 2*time.Second {
+				if o.AuthTimeout != 2 || o.WriteDeadline != 2*time.Second {
 					t.Errorf("AuthTimeout=%v WriteDeadline=%v, want the defaults", o.AuthTimeout, o.WriteDeadline)
 				}
 			},

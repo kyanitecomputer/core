@@ -34,7 +34,7 @@ import (
 // Default timeouts of [Config]. They are far above what a healthy in-process
 // server needs, and far below the production defaults.
 const (
-	defaultAuthTimeout   = time.Second
+	defaultAuthTimeout   = 2 * time.Second
 	defaultWriteDeadline = 2 * time.Second
 	screeSize            = 8 * 1024 * 1024
 	connectTimeout       = 2 * time.Second
@@ -59,8 +59,8 @@ type Config struct {
 	Scree bool
 
 	// AuthTimeout bounds how long the server waits for a client to
-	// authenticate, including the answer of the auth callout. Zero means one
-	// second.
+	// authenticate, including the answer of the auth callout. Zero means two
+	// seconds.
 	AuthTimeout time.Duration
 
 	// WriteDeadline bounds how long the server waits for a client to take
