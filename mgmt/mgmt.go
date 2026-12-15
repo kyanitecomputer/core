@@ -15,6 +15,7 @@ package mgmt
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/nats-io/nats-server/v2/server"
 
@@ -39,6 +40,24 @@ type Config struct {
 	// that many bytes before starting the server (used until flash-backed
 	// storage is wired).
 	RAMStoreSize int64
+	// WriteDeadline bounds how long the server waits for a local client to
+	// take data before it drops the client. The in-process transport has no
+	// buffer, so a client that stops reading stalls the server's writes for
+	// this long; a refused client may be among them. Zero or negative means
+	// [DefaultWriteDeadline].
+	WriteDeadline time.Duration
+}
+
+// DefaultWriteDeadline is the write deadline of the in-process server. Local
+// clients live in the same process and read at once, so it is well below
+// natscore's default, which is sized for network clients.
+const DefaultWriteDeadline = 2 * time.Second
+
+// Normalize fills unset fields with defaults. It is idempotent.
+func (c *Config) Normalize() {
+	if c.WriteDeadline <= 0 {
+		c.WriteDeadline = DefaultWriteDeadline
+	}
 }
 
 // Plane is a started management plane: the embedded server, the auth plane, and
@@ -54,6 +73,7 @@ type Plane struct {
 // callout handler. On return the callout is answering, so LOCAL actors may
 // connect.
 func Start(cfg Config) (*Plane, error) {
+	cfg.Normalize()
 	if cfg.Policy == nil {
 		return nil, fmt.Errorf("mgmt: policy is required")
 	}
@@ -76,14 +96,12 @@ func Start(cfg Config) (*Plane, error) {
 		return nil, fmt.Errorf("mgmt: issuer key: %w", err)
 	}
 
-	opts := natscore.Options(cfg.StoreDir)
-	opts.DontListen = true // pure-IPC baseline; network listeners added later
-	opts.Websocket.Port = 0
-	if err := natscore.EnableAuthCallout(opts, natscore.AuthCallout{
+	opts, err := serverOptions(cfg, natscore.AuthCallout{
 		IssuerPublicKey:  issuerPub,
 		ServicePublicKey: authPlane.ServicePublicKey(),
-	}); err != nil {
-		return nil, fmt.Errorf("mgmt: enable auth callout: %w", err)
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	srv, err := natscore.Start(opts)
@@ -103,6 +121,19 @@ func Start(cfg Config) (*Plane, error) {
 	}
 
 	return &Plane{server: srv, auth: authPlane, svcConn: svcConn}, nil
+}
+
+// serverOptions returns the options of the in-process-only server with the
+// callout enabled. cfg must be normalized.
+func serverOptions(cfg Config, callout natscore.AuthCallout) (*server.Options, error) {
+	opts := natscore.Options(cfg.StoreDir)
+	opts.DontListen = true // pure-IPC baseline; network listeners added later
+	opts.Websocket.Port = 0
+	opts.WriteDeadline = cfg.WriteDeadline
+	if err := natscore.EnableAuthCallout(opts, callout); err != nil {
+		return nil, fmt.Errorf("mgmt: enable auth callout: %w", err)
+	}
+	return opts, nil
 }
 
 // ConnectLocal registers a LOCAL actor with a fresh per-boot NKey and returns
