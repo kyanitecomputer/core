@@ -32,6 +32,58 @@ import (
 // (facet-backend-contract §3.1: /api/connect/schema.v1.<Service>/<Method>).
 const connectBase = "/api/connect"
 
+// limits bounds what one RPC may cost the device. The defaults suit a BMC: the
+// auth messages are tiny, so a small read limit stops a client from making the
+// device buffer megabytes, and an ARM core without caches should not gzip
+// responses that fit in one packet.
+type limits struct {
+	// maxRequestBytes is the largest request message a handler accepts
+	// (connecthttp's own default is 4 MiB); larger ones fail with
+	// ResourceExhausted before any handler runs.
+	maxRequestBytes int
+	// compressMinBytes is the smallest response message that is compressed.
+	compressMinBytes int
+	// callTimeout caps every call. A client deadline (Connect-Timeout-Ms)
+	// only shortens it.
+	callTimeout time.Duration
+}
+
+var defaultLimits = limits{
+	maxRequestBytes:  64 << 10,
+	compressMinBytes: 1 << 10,
+	callTimeout:      30 * time.Second,
+}
+
+// HTTP server timeouts shared by every listener. They also cover the SPA
+// assets, so WriteTimeout leaves room for a slow link to fetch them.
+const (
+	serverReadTimeout  = 30 * time.Second
+	serverWriteTimeout = 2 * time.Minute
+	serverIdleTimeout  = 2 * time.Minute
+)
+
+// newHTTPServer returns a server for h with the shared timeouts.
+func newHTTPServer(h http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       serverReadTimeout,
+		WriteTimeout:      serverWriteTimeout,
+		IdleTimeout:       serverIdleTimeout,
+	}
+}
+
+// capCallTimeout is a server interceptor that cancels the call context after d.
+func capCallTimeout(d time.Duration) connect.ServerInterceptor {
+	return func(next connect.ServerFunc) connect.ServerFunc {
+		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+			ctx, cancel := context.WithTimeout(ctx, d)
+			defer cancel()
+			return next(ctx, spec, stream)
+		}
+	}
+}
+
 // prefixMux mounts connecthttp routes under prefix, stripping it again before
 // the request reaches the Connect handler.
 type prefixMux struct {
@@ -44,12 +96,16 @@ func (m prefixMux) Handle(pattern string, h http.Handler) {
 }
 
 // mountConnect registers the ConnectRPC services on mux under prefix.
-func mountConnect(mux *http.ServeMux, prefix string, auth schemav1connect.AuthServiceHandler) {
-	server := connect.NewServer()
+func mountConnect(mux *http.ServeMux, prefix string, auth schemav1connect.AuthServiceHandler, l limits) {
+	server := connect.NewServer(capCallTimeout(l.callTimeout))
 	if auth != nil {
 		schemav1connect.RegisterAuthServiceHandler(server, auth)
 	}
-	connecthttp.Mount(prefixMux{mux: mux, prefix: prefix}, server)
+	connecthttp.Mount(prefixMux{mux: mux, prefix: prefix}, server,
+		connecthttp.WithReadMaxBytes(l.maxRequestBytes),
+		connecthttp.WithCompressMinBytes(l.compressMinBytes),
+		connecthttp.WithRequireConnectProtocolHeader(),
+	)
 }
 
 // Mux builds the management HTTP handler. It mounts the provided ConnectRPC
@@ -57,7 +113,7 @@ func mountConnect(mux *http.ServeMux, prefix string, auth schemav1connect.AuthSe
 // core grows.
 func Mux(auth schemav1connect.AuthServiceHandler) *http.ServeMux {
 	mux := http.NewServeMux()
-	mountConnect(mux, "", auth)
+	mountConnect(mux, "", auth, defaultLimits)
 	return mux
 }
 
@@ -67,8 +123,12 @@ func Mux(auth schemav1connect.AuthServiceHandler) *http.ServeMux {
 // which case unmatched paths 404). This is the handler cairn and vein serve
 // over TLS on :443.
 func Handler(auth schemav1connect.AuthServiceHandler, assets fs.FS) http.Handler {
+	return newHandler(auth, assets, defaultLimits)
+}
+
+func newHandler(auth schemav1connect.AuthServiceHandler, assets fs.FS, l limits) http.Handler {
 	mux := http.NewServeMux()
-	mountConnect(mux, connectBase, auth)
+	mountConnect(mux, connectBase, auth, l)
 	if assets != nil {
 		mux.Handle("/", SPAHandler(assets))
 	}
@@ -84,10 +144,7 @@ func ListenAndServe(ctx context.Context, port uint16, h http.Handler) error {
 		return fmt.Errorf("webui: listen :%d: %w", port, err)
 	}
 
-	srv := &http.Server{
-		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := newHTTPServer(h)
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()
