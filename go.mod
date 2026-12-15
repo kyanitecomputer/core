@@ -12,6 +12,7 @@ require (
 	go.opentelemetry.io/otel v1.42.0
 	go.opentelemetry.io/otel/sdk v1.42.0
 	go.opentelemetry.io/otel/trace v1.42.0
+	go.opentelemetry.io/proto/otlp v1.12.0
 	golang.org/x/crypto v0.58.0
 	google.golang.org/protobuf v1.36.12
 	src.kyanite.computer/schema/gen/go v0.0.0-20261215205830-f073ae29b865
