@@ -50,6 +50,9 @@ const (
 const (
 	// ServiceName is the emitting service/runtime name (e.g. "vein", "cairn").
 	ServiceName Key = "service.name"
+	// Component names the subsystem a record comes from (e.g. "cfg", "net").
+	// The console prints it as a "[component]" prefix.
+	Component Key = "component"
 )
 
 // State-machine keys (project-local fsm.* namespace) for transition span events
