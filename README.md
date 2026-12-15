@@ -33,6 +33,7 @@ go get src.kyanite.computer/core
 | `auth` | Capability-to-permission policy, per-boot NKey registry, JWT issuance, callout |
 | `mgmt` | Management-plane bootstrap |
 | `telemetry` | slog console, in-process ring buffer, trace-correlated logging |
+| `telemetry/otlp` | Allocation-free OTLP protobuf encoder for logs, traces and metrics, and a slog bridge (`otlpslog`) |
 | `fsm` | Generic compiled hierarchical state machine with snapshot/restore and DOT/Mermaid export |
 | `cfgstore` | Scree-backed typed configuration store |
 | `ramnor` | RAM-backed block device for Scree |
