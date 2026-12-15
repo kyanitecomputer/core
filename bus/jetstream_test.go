@@ -8,14 +8,11 @@ import (
 	"time"
 
 	"src.kyanite.computer/core/bus"
-	"src.kyanite.computer/core/natscore"
+	"src.kyanite.computer/core/testkit/natstest"
 )
 
 func TestEnsureStreamAndPublish(t *testing.T) {
-	if _, err := natscore.RegisterRAMStore(8 * 1024 * 1024); err != nil {
-		t.Fatalf("RegisterRAMStore: %v", err)
-	}
-	srv := startServer(t)
+	srv := natstest.Start(t, natstest.Config{TCP: true, Scree: true})
 	c, err := bus.Connect(bus.Options{Name: "js-host", URL: srv.ClientURL()})
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -65,7 +62,7 @@ func TestEnsureStreamAndPublish(t *testing.T) {
 }
 
 func TestEnsureStreamValidation(t *testing.T) {
-	srv := startServer(t)
+	srv := natstest.Start(t, natstest.Config{TCP: true})
 	c, err := bus.Connect(bus.Options{Name: "js-host2", URL: srv.ClientURL()})
 	if err != nil {
 		t.Fatalf("Connect: %v", err)

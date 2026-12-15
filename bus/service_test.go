@@ -9,10 +9,11 @@ import (
 	"time"
 
 	"src.kyanite.computer/core/bus"
+	"src.kyanite.computer/core/testkit/natstest"
 )
 
 func TestServiceEndpointRequestReply(t *testing.T) {
-	srv := startServer(t)
+	srv := natstest.Start(t, natstest.Config{})
 	c, err := bus.Connect(bus.Options{Name: "svc-host", InProcess: srv})
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -48,7 +49,7 @@ func TestServiceEndpointRequestReply(t *testing.T) {
 }
 
 func TestServiceGroupsAndDiscovery(t *testing.T) {
-	srv := startServer(t)
+	srv := natstest.Start(t, natstest.Config{})
 	c, err := bus.Connect(bus.Options{Name: "svc-host2", InProcess: srv})
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
@@ -104,7 +105,7 @@ func TestServiceGroupsAndDiscovery(t *testing.T) {
 }
 
 func TestServiceValidation(t *testing.T) {
-	srv := startServer(t)
+	srv := natstest.Start(t, natstest.Config{})
 	c, err := bus.Connect(bus.Options{Name: "svc-host3", InProcess: srv})
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
