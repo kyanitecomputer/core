@@ -2,12 +2,12 @@ package webui_test
 
 import (
 	"context"
+	"errors"
 	"net/http"
-	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"connectrpc.com/connect/v2"
-	"connectrpc.com/connect/v2/connecthttp"
 
 	v1 "src.kyanite.computer/schema/gen/go/schema/v1"
 	"src.kyanite.computer/schema/gen/go/schema/v1/schemav1connect"
@@ -22,151 +22,233 @@ func adminChecker(u, p string) (v1.UserRole, bool) {
 	return v1.UserRole_USER_ROLE_UNSPECIFIED, false
 }
 
-// newAuthClient serves a fresh AuthHandler at the same-origin /api/connect base
-// the SPA uses and returns a generated client for it. The client has no cookie
-// jar; tests drive the cookie manually to prove Set-Cookie / Cookie round-trips.
-func newAuthClient(t *testing.T) schemav1connect.AuthServiceClient {
+// login signs in as admin and returns the session cookie id.
+func login(t *testing.T, client schemav1connect.AuthServiceClient) string {
 	t.Helper()
-	srv := httptest.NewServer(webui.Handler(webui.NewAuthHandler(adminChecker), nil))
-	t.Cleanup(srv.Close)
-	return schemav1connect.NewAuthServiceClient(connect.NewClient(
-		connecthttp.NewTransport(srv.Client(), srv.URL+"/api/connect"),
-	))
-}
-
-// withCookie returns a context whose call sends c as the Cookie header.
-func withCookie(ctx context.Context, c *http.Cookie) context.Context {
-	ctx, info := connect.NewClientContext(ctx)
-	info.RequestHeader().Set("Cookie", c.String())
-	return ctx
-}
-
-// setCookieOf returns the parsed Set-Cookie of a completed call.
-func setCookieOf(t *testing.T, info *connect.CallInfo) *http.Cookie {
-	t.Helper()
-	raw := info.ResponseHeader().Get("Set-Cookie")
-	if raw == "" {
-		t.Fatal("response has no Set-Cookie")
-	}
-	c, err := http.ParseSetCookie(raw)
-	if err != nil {
-		t.Fatalf("ParseSetCookie(%q): %v", raw, err)
-	}
-	return c
-}
-
-func TestAuthHandlerSessionLifecycle(t *testing.T) {
-	client := newAuthClient(t)
-
 	ctx, info := connect.NewClientContext(context.Background())
-	login, err := client.Login(ctx, &v1.LoginRequest{Username: "admin", Password: "admin"})
-	if err != nil {
+	if _, err := client.Login(ctx, &v1.LoginRequest{Username: "admin", Password: "admin"}); err != nil {
 		t.Fatalf("Login: %v", err)
 	}
-	if login.GetAccessToken() == "" {
-		t.Fatal("empty access token")
-	}
-	if login.GetUsername() != "admin" || login.GetRole() != v1.UserRole_USER_ROLE_ADMIN {
-		t.Fatalf("Login user = %q/%v", login.GetUsername(), login.GetRole())
-	}
-	cookie := setCookieOf(t, info)
-	if cookie.Name != "__Host-facet_session" || cookie.Value == "" ||
-		cookie.Path != "/" || !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode {
-		t.Fatalf("session cookie = %+v", cookie)
-	}
+	return setCookieOf(t, info).Value
+}
 
-	// GetCurrentUser with the cookie restores the session.
-	cur, err := client.GetCurrentUser(withCookie(context.Background(), cookie), &v1.GetCurrentUserRequest{})
-	if err != nil {
-		t.Fatalf("GetCurrentUser: %v", err)
+func TestLogin(t *testing.T) {
+	tests := []struct {
+		name     string
+		username string
+		password string
+		wantCode connect.Code // 0: success
+		wantMsg  string
+	}{
+		{name: "valid credentials", username: "admin", password: "admin"},
+		{name: "wrong password", username: "admin", password: "nope", wantCode: connect.CodeUnauthenticated, wantMsg: "invalid credentials"},
+		{name: "unknown user", username: "ghost", password: "admin", wantCode: connect.CodeUnauthenticated, wantMsg: "invalid credentials"},
+		{name: "empty credentials", wantCode: connect.CodeUnauthenticated, wantMsg: "invalid credentials"},
 	}
-	if cur.GetUsername() != "admin" || cur.GetRole() != v1.UserRole_USER_ROLE_ADMIN {
-		t.Fatalf("restored user = %q/%v", cur.GetUsername(), cur.GetRole())
-	}
-	if cur.GetAccessToken() == "" || cur.GetAccessToken() == login.GetAccessToken() {
-		t.Fatal("GetCurrentUser did not re-mint a fresh access token")
-	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newInProcessClient(t, webui.NewAuthHandler(adminChecker))
+			ctx, info := connect.NewClientContext(context.Background())
+			resp, err := client.Login(ctx, &v1.LoginRequest{Username: tt.username, Password: tt.password})
 
-	// Logout expires the cookie and revokes the session server-side.
-	ctx, info = connect.NewClientContext(context.Background())
-	info.RequestHeader().Set("Cookie", cookie.String())
-	if _, err := client.Logout(ctx, &v1.LogoutRequest{}); err != nil {
-		t.Fatalf("Logout: %v", err)
-	}
-	if expired := setCookieOf(t, info); expired.Name != cookie.Name || expired.Value != "" || expired.MaxAge != -1 {
-		t.Fatalf("Logout cookie = %+v, want %s expired", expired, cookie.Name)
-	}
-	_, err = client.GetCurrentUser(withCookie(context.Background(), cookie), &v1.GetCurrentUserRequest{})
-	if got := connect.CodeOf(err); got != connect.CodeUnauthenticated {
-		t.Fatalf("GetCurrentUser after Logout code = %v (err %v), want Unauthenticated", got, err)
+			if tt.wantCode != 0 {
+				cerr, ok := errors.AsType[*connect.Error](err)
+				if !ok || cerr.Code() != tt.wantCode || cerr.Message() != tt.wantMsg {
+					t.Fatalf("Login error = %v, want code %v message %q", err, tt.wantCode, tt.wantMsg)
+				}
+				if info.ResponseHeader().Has("Set-Cookie") {
+					t.Fatal("failed Login set a cookie")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Login: %v", err)
+			}
+			if resp.GetAccessToken() == "" || resp.GetExpiresAt() == nil {
+				t.Fatalf("Login response lacks a token or expiry: %v", resp)
+			}
+			if resp.GetUsername() != tt.username || resp.GetRole() != v1.UserRole_USER_ROLE_ADMIN {
+				t.Fatalf("Login user = %q/%v", resp.GetUsername(), resp.GetRole())
+			}
+			c := setCookieOf(t, info)
+			if c.Name != sessionCookieName || c.Value == "" || c.Path != "/" ||
+				!c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteStrictMode || c.MaxAge != 0 {
+				t.Fatalf("session cookie = %+v", c)
+			}
+		})
 	}
 }
 
-func TestAuthHandlerUnauthenticated(t *testing.T) {
+func TestGetCurrentUser(t *testing.T) {
 	tests := []struct {
 		name string
-		call func(ctx context.Context, c schemav1connect.AuthServiceClient) error
-		ctx  func(ctx context.Context) context.Context
+		// ctx builds the call context; id is a live session's cookie id.
+		ctx      func(t *testing.T, client schemav1connect.AuthServiceClient, id string) context.Context
+		wantCode connect.Code // 0: success
 	}{
 		{
-			name: "login bad password",
-			call: func(ctx context.Context, c schemav1connect.AuthServiceClient) error {
-				_, err := c.Login(ctx, &v1.LoginRequest{Username: "admin", Password: "nope"})
-				return err
+			name: "valid session",
+			ctx: func(_ *testing.T, _ schemav1connect.AuthServiceClient, id string) context.Context {
+				return cookieCtx(id)
 			},
 		},
 		{
-			name: "login unknown user",
-			call: func(ctx context.Context, c schemav1connect.AuthServiceClient) error {
-				_, err := c.Login(ctx, &v1.LoginRequest{Username: "ghost", Password: "admin"})
-				return err
+			name: "no cookie",
+			ctx: func(*testing.T, schemav1connect.AuthServiceClient, string) context.Context {
+				return context.Background()
 			},
+			wantCode: connect.CodeUnauthenticated,
 		},
 		{
-			name: "get current user without cookie",
-			call: func(ctx context.Context, c schemav1connect.AuthServiceClient) error {
-				_, err := c.GetCurrentUser(ctx, &v1.GetCurrentUserRequest{})
-				return err
+			name: "unknown session",
+			ctx: func(*testing.T, schemav1connect.AuthServiceClient, string) context.Context {
+				return cookieCtx("deadbeef")
 			},
+			wantCode: connect.CodeUnauthenticated,
 		},
 		{
-			name: "get current user with unknown session",
-			ctx: func(ctx context.Context) context.Context {
-				return withCookie(ctx, &http.Cookie{Name: "__Host-facet_session", Value: "deadbeef"})
+			name: "empty session value",
+			ctx: func(*testing.T, schemav1connect.AuthServiceClient, string) context.Context {
+				return cookieCtx("")
 			},
-			call: func(ctx context.Context, c schemav1connect.AuthServiceClient) error {
-				_, err := c.GetCurrentUser(ctx, &v1.GetCurrentUserRequest{})
-				return err
-			},
+			wantCode: connect.CodeUnauthenticated,
 		},
 		{
-			name: "get current user with empty session cookie",
-			ctx: func(ctx context.Context) context.Context {
-				return withCookie(ctx, &http.Cookie{Name: "__Host-facet_session"})
+			name: "other cookie name",
+			ctx: func(_ *testing.T, _ schemav1connect.AuthServiceClient, id string) context.Context {
+				ctx, info := connect.NewClientContext(context.Background())
+				info.RequestHeader().Set("Cookie", (&http.Cookie{Name: "other", Value: id}).String())
+				return ctx
 			},
-			call: func(ctx context.Context, c schemav1connect.AuthServiceClient) error {
-				_, err := c.GetCurrentUser(ctx, &v1.GetCurrentUserRequest{})
-				return err
+			wantCode: connect.CodeUnauthenticated,
+		},
+		{
+			name: "session revoked by logout",
+			ctx: func(t *testing.T, client schemav1connect.AuthServiceClient, id string) context.Context {
+				if _, err := client.Logout(cookieCtx(id), &v1.LogoutRequest{}); err != nil {
+					t.Fatalf("Logout: %v", err)
+				}
+				return cookieCtx(id)
 			},
+			wantCode: connect.CodeUnauthenticated,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			if tt.ctx != nil {
-				ctx = tt.ctx(ctx)
+			client := newInProcessClient(t, webui.NewAuthHandler(adminChecker))
+			id := login(t, client)
+			cur, err := client.GetCurrentUser(tt.ctx(t, client, id), &v1.GetCurrentUserRequest{})
+
+			if tt.wantCode != 0 {
+				if got := connect.CodeOf(err); got != tt.wantCode {
+					t.Fatalf("code = %v (err %v), want %v", got, err, tt.wantCode)
+				}
+				return
 			}
-			err := tt.call(ctx, newAuthClient(t))
-			if got := connect.CodeOf(err); got != connect.CodeUnauthenticated {
-				t.Fatalf("code = %v (err %v), want Unauthenticated", got, err)
+			if err != nil {
+				t.Fatalf("GetCurrentUser: %v", err)
+			}
+			if cur.GetUsername() != "admin" || cur.GetRole() != v1.UserRole_USER_ROLE_ADMIN || cur.GetAccessToken() == "" {
+				t.Fatalf("GetCurrentUser = %v", cur)
+			}
+		})
+	}
+}
+
+func TestLogout(t *testing.T) {
+	tests := []struct {
+		name string
+		id   func(live string) string // cookie id sent; "" sends no cookie
+	}{
+		{name: "live session", id: func(live string) string { return live }},
+		{name: "unknown session", id: func(string) string { return "deadbeef" }},
+		{name: "no cookie", id: func(string) string { return "" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newInProcessClient(t, webui.NewAuthHandler(adminChecker))
+			live := login(t, client)
+
+			ctx, info := newCall(tt.id(live))
+			if _, err := client.Logout(ctx, &v1.LogoutRequest{}); err != nil {
+				t.Fatalf("Logout: %v", err)
+			}
+			if c := setCookieOf(t, info); c.Name != sessionCookieName || c.Value != "" || c.MaxAge != -1 {
+				t.Fatalf("Logout cookie = %+v, want %s expired", c, sessionCookieName)
+			}
+
+			// Only a logout of the live session revokes it.
+			_, err := client.GetCurrentUser(cookieCtx(live), &v1.GetCurrentUserRequest{})
+			revoked := tt.id(live) == live
+			if revoked != (connect.CodeOf(err) == connect.CodeUnauthenticated) {
+				t.Fatalf("GetCurrentUser after Logout err = %v, session revoked = %v", err, revoked)
 			}
 		})
 	}
 }
 
 func TestAuthHandlerUnimplemented(t *testing.T) {
-	_, err := newAuthClient(t).ChangePassword(context.Background(), &v1.ChangePasswordRequest{})
-	if got := connect.CodeOf(err); got != connect.CodeUnimplemented {
-		t.Fatalf("ChangePassword code = %v (err %v), want Unimplemented", got, err)
+	client := newInProcessClient(t, webui.NewAuthHandler(adminChecker))
+	ctx := context.Background()
+	tests := []struct {
+		name string
+		call func() error
+	}{
+		{"ChangePassword", func() error { _, err := client.ChangePassword(ctx, &v1.ChangePasswordRequest{}); return err }},
+		{"WebAuthnLoginBegin", func() error { _, err := client.WebAuthnLoginBegin(ctx, &v1.WebAuthnLoginBeginRequest{}); return err }},
+		{"ListOIDCProviders", func() error { _, err := client.ListOIDCProviders(ctx, &v1.ListOIDCProvidersRequest{}); return err }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := connect.CodeOf(tt.call()); got != connect.CodeUnimplemented {
+				t.Fatalf("code = %v, want Unimplemented", got)
+			}
+		})
+	}
+}
+
+// failingReader stands in for a broken entropy source.
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+// TestAuthHandlerInternalErrors checks that an entropy failure reaches the
+// client as a generic Internal error, while the server side keeps the cause.
+func TestAuthHandlerInternalErrors(t *testing.T) {
+	errEntropy := errors.New("entropy source on fire")
+	tests := []struct {
+		name string
+		call func(client schemav1connect.AuthServiceClient, id string) error
+	}{
+		{"Login", func(c schemav1connect.AuthServiceClient, _ string) error {
+			_, err := c.Login(context.Background(), &v1.LoginRequest{Username: "admin", Password: "admin"})
+			return err
+		}},
+		{"GetCurrentUser", func(c schemav1connect.AuthServiceClient, id string) error {
+			_, err := c.GetCurrentUser(cookieCtx(id), &v1.GetCurrentUserRequest{})
+			return err
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := webui.NewAuthHandler(adminChecker)
+			var recorded serverErrors
+			client := newInProcessClient(t, h, recorded.interceptor())
+			id := login(t, client)
+
+			webui.SetEntropy(h, failingReader{errEntropy})
+			err := tt.call(client, id)
+
+			cerr, ok := errors.AsType[*connect.Error](err)
+			if !ok || cerr.Code() != connect.CodeInternal || cerr.Message() != "could not generate token" {
+				t.Fatalf("client error = %v, want Internal \"could not generate token\"", err)
+			}
+			if strings.Contains(err.Error(), errEntropy.Error()) {
+				t.Fatalf("client error %q leaks the cause", err)
+			}
+			if got := recorded.last(t); !errors.Is(got, errEntropy) {
+				t.Fatalf("server error %v does not wrap the cause", got)
+			}
+		})
 	}
 }
