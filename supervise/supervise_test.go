@@ -131,7 +131,7 @@ func TestGoexitContained(t *testing.T) {
 }
 
 func TestGracefulShutdown(t *testing.T) {
-	started := make(chan struct{})
+	started := make(chan struct{}, 1) // the send is non-blocking and may run before the receive
 	s := New("t", quietOpts()...)
 	s.Add(Spec{Name: "coop", Restart: Permanent, Start: func(ctx context.Context) error {
 		select {
