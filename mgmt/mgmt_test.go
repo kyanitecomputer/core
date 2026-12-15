@@ -3,12 +3,14 @@
 package mgmt_test
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/nats-io/nats.go"
 
 	"src.kyanite.computer/core/auth"
+	"src.kyanite.computer/core/bus"
 	"src.kyanite.computer/core/mgmt"
 )
 
@@ -67,5 +69,34 @@ func TestPlaneBootstrapAndLocalMessaging(t *testing.T) {
 func TestStartRequiresPolicy(t *testing.T) {
 	if _, err := mgmt.Start(mgmt.Config{}); err == nil {
 		t.Fatal("expected error without policy")
+	}
+}
+
+func TestStartDeniesUnregisteredActor(t *testing.T) {
+	pb := auth.NewPolicy().DenySystem()
+	policy, err := pb.Build()
+	if err != nil {
+		t.Fatalf("policy build: %v", err)
+	}
+	plane, err := mgmt.Start(mgmt.Config{Policy: policy, StoreDir: t.TempDir()})
+	if err != nil {
+		t.Fatalf("mgmt.Start: %v", err)
+	}
+	t.Cleanup(func() { plane.Server().Shutdown() })
+
+	// A key the plane never registered is refused with an authorization
+	// error, and promptly: the server's write deadline is two seconds, so a
+	// refusal that waited for it would show as a pipe error instead.
+	seed, _, err := auth.GenerateUserKey()
+	if err != nil {
+		t.Fatalf("GenerateUserKey: %v", err)
+	}
+	conn, err := bus.Connect(bus.Options{Name: "stranger", InProcess: plane.Server(), NKeySeed: seed})
+	if err == nil {
+		conn.Close()
+		t.Fatal("unregistered actor was allowed to connect")
+	}
+	if !errors.Is(err, nats.ErrAuthorization) {
+		t.Fatalf("connect error = %v, want %v", err, nats.ErrAuthorization)
 	}
 }
