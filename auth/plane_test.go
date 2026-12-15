@@ -6,15 +6,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
 	"src.kyanite.computer/core/auth"
 	"src.kyanite.computer/core/bus"
 	"src.kyanite.computer/core/natscore"
+	"src.kyanite.computer/core/testkit/natstest"
 )
 
-func buildPlaneAndServer(t *testing.T) (*auth.Plane, *server.Server) {
+func buildPlaneAndServer(t *testing.T) (*auth.Plane, *natstest.Server) {
 	t.Helper()
 	pb := auth.NewPolicy().DenySystem()
 	pb.Capability("beat.publish").Publish("kyanite.{domain}.{device}.beat")
@@ -32,21 +32,12 @@ func buildPlaneAndServer(t *testing.T) (*auth.Plane, *server.Server) {
 		t.Fatalf("IssuerPublicKey: %v", err)
 	}
 
-	opts := natscore.Options(t.TempDir())
-	opts.NoLog = true
-	opts.DontListen = true
-	opts.Websocket.Port = 0
-	if err := natscore.EnableAuthCallout(opts, natscore.AuthCallout{
-		IssuerPublicKey:  issPub,
-		ServicePublicKey: plane.ServicePublicKey(),
-	}); err != nil {
-		t.Fatalf("EnableAuthCallout: %v", err)
-	}
-	srv, err := natscore.Start(opts)
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	t.Cleanup(srv.Shutdown)
+	srv := natstest.Start(t, natstest.Config{
+		Callout: &natscore.AuthCallout{
+			IssuerPublicKey:  issPub,
+			ServicePublicKey: plane.ServicePublicKey(),
+		},
+	})
 
 	svcConn, err := plane.DialService(srv)
 	if err != nil {
