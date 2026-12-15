@@ -71,7 +71,7 @@ func TestHTTPMounting(t *testing.T) {
 		{
 			name: "NewHandler serves a prebuilt server",
 			handler: func() http.Handler {
-				return webui.NewHandler(rpc.NewServer(rpc.Config{}, rpc.Services{Auth: webui.NewAuthHandler(adminChecker)}), nil)
+				return webui.NewHandler(rpc.NewServer(rpc.Config{}, rpc.Register[schemav1connect.AuthServiceHandler](schemav1connect.RegisterAuthServiceHandler, webui.NewAuthHandler(adminChecker))), nil)
 			},
 			path: "/api/connect/schema.v1.AuthService/Login",
 			want: http.StatusOK,

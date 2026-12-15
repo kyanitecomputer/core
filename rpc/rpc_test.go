@@ -36,23 +36,81 @@ func client(server *connect.Server) schemav1connect.AuthServiceClient {
 	return schemav1connect.NewAuthServiceClient(connect.NewClient(connectinprocess.New(server)))
 }
 
-func TestNewServerServices(t *testing.T) {
+// authServer returns the Registrar that serves h as the AuthService.
+func authServer(h schemav1connect.AuthServiceHandler) rpc.Registrar {
+	return rpc.Register(schemav1connect.RegisterAuthServiceHandler, h)
+}
+
+// users answers ListUsers with a fixed user, so a second service can be told
+// from the first.
+type users struct {
+	schemav1connect.UnimplementedUserServiceHandler
+}
+
+func (users) ListUsers(context.Context, *v1.ListUsersRequest) (*v1.ListUsersResponse, error) {
+	return &v1.ListUsersResponse{Users: []*v1.User{{Username: "listed"}}}, nil
+}
+
+func TestNewServerRegistrars(t *testing.T) {
+	var nilAuth schemav1connect.AuthServiceHandler
 	tests := []struct {
-		name     string
-		services rpc.Services
-		wantCode connect.Code // 0: success
+		name       string
+		registrars []rpc.Registrar
+		wantLogin  connect.Code // 0: success
+		wantList   connect.Code
 	}{
-		{name: "registered service", services: rpc.Services{Auth: auth{fn: echo}}},
-		{name: "nil service is unregistered", services: rpc.Services{}, wantCode: connect.CodeUnimplemented},
+		{
+			name:       "registered service",
+			registrars: []rpc.Registrar{authServer(auth{fn: echo})},
+			wantList:   connect.CodeUnimplemented,
+		},
+		{
+			name:       "nil service is unregistered",
+			registrars: []rpc.Registrar{authServer(nilAuth)},
+			wantLogin:  connect.CodeUnimplemented,
+			wantList:   connect.CodeUnimplemented,
+		},
+		{
+			name:       "no registrars",
+			registrars: nil,
+			wantLogin:  connect.CodeUnimplemented,
+			wantList:   connect.CodeUnimplemented,
+		},
+		{
+			name:       "nil registrar is skipped",
+			registrars: []rpc.Registrar{nil, authServer(auth{fn: echo})},
+			wantList:   connect.CodeUnimplemented,
+		},
+		{
+			name: "several services",
+			registrars: []rpc.Registrar{
+				authServer(auth{fn: echo}),
+				rpc.Register(schemav1connect.RegisterUserServiceHandler, schemav1connect.UserServiceHandler(users{})),
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := client(rpc.NewServer(rpc.Config{}, tt.services)).Login(context.Background(), &v1.LoginRequest{Username: "u"})
-			if got := connect.CodeOf(err); (tt.wantCode == 0 && err != nil) || (tt.wantCode != 0 && got != tt.wantCode) {
-				t.Fatalf("err = %v, want code %v", err, tt.wantCode)
+			conn := connect.NewClient(connectinprocess.New(rpc.NewServer(rpc.Config{}, tt.registrars...)))
+			_, err := schemav1connect.NewAuthServiceClient(conn).Login(context.Background(), &v1.LoginRequest{Username: "u"})
+			if got := connect.CodeOf(err); (tt.wantLogin == 0 && err != nil) || (tt.wantLogin != 0 && got != tt.wantLogin) {
+				t.Fatalf("Login err = %v, want code %v", err, tt.wantLogin)
+			}
+			_, err = schemav1connect.NewUserServiceClient(conn).ListUsers(context.Background(), &v1.ListUsersRequest{})
+			if got := connect.CodeOf(err); (tt.wantList == 0 && err != nil) || (tt.wantList != 0 && got != tt.wantList) {
+				t.Fatalf("ListUsers err = %v, want code %v", err, tt.wantList)
 			}
 		})
 	}
+}
+
+func TestNewServerDuplicatePanics(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("registering a service twice did not panic")
+		}
+	}()
+	rpc.NewServer(rpc.Config{}, authServer(auth{fn: echo}), authServer(auth{fn: echo}))
 }
 
 func TestCallTimeoutCap(t *testing.T) {
@@ -89,7 +147,7 @@ func TestCallTimeoutCap(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := rpc.NewServer(rpc.Config{CallTimeout: tt.cap}, rpc.Services{Auth: auth{fn: block}})
+			server := rpc.NewServer(rpc.Config{CallTimeout: tt.cap}, authServer(auth{fn: block}))
 			ctx, cancel := tt.clientCtx()
 			defer cancel()
 			start := time.Now()
@@ -111,7 +169,7 @@ func TestCallTimeoutDefault(t *testing.T) {
 		return &v1.LoginResponse{}, nil
 	}
 	start := time.Now()
-	server := rpc.NewServer(rpc.Config{}, rpc.Services{Auth: auth{fn: probe}})
+	server := rpc.NewServer(rpc.Config{}, authServer(auth{fn: probe}))
 	if _, err := client(server).Login(context.Background(), &v1.LoginRequest{}); err != nil {
 		t.Fatal(err)
 	}
@@ -183,7 +241,7 @@ func TestInterceptors(t *testing.T) {
 				o.add("handler")
 				return echo(ctx, req)
 			}}
-			server := rpc.NewServer(rpc.Config{Interceptors: tt.interceptors(&o)}, rpc.Services{Auth: handler})
+			server := rpc.NewServer(rpc.Config{Interceptors: tt.interceptors(&o)}, authServer(handler))
 			_, err := client(server).Login(context.Background(), &v1.LoginRequest{})
 			if got := connect.CodeOf(err); (tt.wantCode == 0 && err != nil) || (tt.wantCode != 0 && got != tt.wantCode) {
 				t.Fatalf("err = %v, want code %v", err, tt.wantCode)

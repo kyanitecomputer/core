@@ -22,7 +22,7 @@ const sessionCookieName = "__Host-facet_session"
 // interceptors wrap every call, after the call timeout cap.
 func newInProcessClient(t *testing.T, h schemav1connect.AuthServiceHandler, interceptors ...connect.ServerInterceptor) schemav1connect.AuthServiceClient {
 	t.Helper()
-	server := rpc.NewServer(rpc.Config{Interceptors: interceptors}, rpc.Services{Auth: h})
+	server := rpc.NewServer(rpc.Config{Interceptors: interceptors}, rpc.Register(schemav1connect.RegisterAuthServiceHandler, h))
 	return schemav1connect.NewAuthServiceClient(connect.NewClient(connectinprocess.New(server)))
 }
 

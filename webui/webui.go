@@ -41,8 +41,9 @@ const connectBase = "/api/connect"
 const (
 	// maxRequestBytes is the largest request message a handler accepts
 	// (connecthttp's own default is 4 MiB); larger ones fail with
-	// ResourceExhausted before any handler runs.
-	maxRequestBytes = 64 << 10
+	// ResourceExhausted before any handler runs. The NATS transport uses the
+	// same limit.
+	maxRequestBytes = rpc.DefaultMaxRequestBytes
 	// compressMinBytes is the smallest response message that is compressed.
 	compressMinBytes = 1 << 10
 )
@@ -87,12 +88,18 @@ func mountRPC(mux *http.ServeMux, prefix string, server *connect.Server) {
 	)
 }
 
+// newServer returns the RPC server for the AuthService implementation auth; a
+// nil auth registers no service.
+func newServer(auth schemav1connect.AuthServiceHandler) *connect.Server {
+	return rpc.NewServer(rpc.Config{}, rpc.Register(schemav1connect.RegisterAuthServiceHandler, auth))
+}
+
 // Mux builds the management HTTP handler for the AuthService implementation
 // auth, mounted at the root. The embedded SPA and additional services are added
 // as the core grows.
 func Mux(auth schemav1connect.AuthServiceHandler) *http.ServeMux {
 	mux := http.NewServeMux()
-	mountRPC(mux, "", rpc.NewServer(rpc.Config{}, rpc.Services{Auth: auth}))
+	mountRPC(mux, "", newServer(auth))
 	return mux
 }
 
@@ -100,7 +107,7 @@ func Mux(auth schemav1connect.AuthServiceHandler) *http.ServeMux {
 // implementation auth (nil mounts no service): see [NewHandler]. This is the
 // handler cairn and vein serve over TLS on :443.
 func Handler(auth schemav1connect.AuthServiceHandler, assets fs.FS) http.Handler {
-	return NewHandler(rpc.NewServer(rpc.Config{}, rpc.Services{Auth: auth}), assets)
+	return NewHandler(newServer(auth), assets)
 }
 
 // NewHandler serves server over the Connect protocol under /api/connect and the
