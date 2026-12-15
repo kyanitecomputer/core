@@ -78,6 +78,7 @@ func Start(cfg Config) (*Plane, error) {
 
 	opts := natscore.Options(cfg.StoreDir)
 	opts.DontListen = true // pure-IPC baseline; network listeners added later
+	opts.Websocket.Port = 0
 	if err := natscore.EnableAuthCallout(opts, natscore.AuthCallout{
 		IssuerPublicKey:  issuerPub,
 		ServicePublicKey: authPlane.ServicePublicKey(),
