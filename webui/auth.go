@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"io"
 	"net/http"
 	"sync"
 	"time"
@@ -42,7 +43,8 @@ type CredentialChecker func(username, password string) (role v1.UserRole, ok boo
 type AuthHandler struct {
 	schemav1connect.UnimplementedAuthServiceHandler
 
-	check CredentialChecker
+	check   CredentialChecker
+	entropy io.Reader // session and token randomness; crypto/rand in production
 
 	mu       sync.Mutex
 	sessions map[string]session // cookie id → session
@@ -55,12 +57,12 @@ type session struct {
 
 // NewAuthHandler builds an AuthHandler validating credentials with check.
 func NewAuthHandler(check CredentialChecker) *AuthHandler {
-	return &AuthHandler{check: check, sessions: make(map[string]session)}
+	return &AuthHandler{check: check, entropy: rand.Reader, sessions: make(map[string]session)}
 }
 
-func randomID() (string, error) {
+func (a *AuthHandler) randomID() (string, error) {
 	var b [32]byte
-	if _, err := rand.Read(b[:]); err != nil {
+	if _, err := io.ReadFull(a.entropy, b[:]); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
@@ -76,8 +78,8 @@ func callInfo(ctx context.Context) (*connect.CallInfo, error) {
 	return info, nil
 }
 
-// errRandom hides the entropy-source failure from the client; the cause is
-// kept for server-side errors.Is/As.
+// errRandom is the client-visible form of an entropy-source failure: a generic
+// message, with the cause kept for server-side errors.Is/As and never sent.
 func errRandom(err error) *connect.Error {
 	return connect.NewError(connect.CodeInternal, "could not generate token").WithCause(err)
 }
@@ -93,7 +95,7 @@ func (a *AuthHandler) Login(ctx context.Context, req *v1.LoginRequest) (*v1.Logi
 	if !ok {
 		return nil, connect.NewError(connect.CodeUnauthenticated, "invalid credentials")
 	}
-	id, err := randomID()
+	id, err := a.randomID()
 	if err != nil {
 		return nil, errRandom(err)
 	}
@@ -101,7 +103,7 @@ func (a *AuthHandler) Login(ctx context.Context, req *v1.LoginRequest) (*v1.Logi
 	a.sessions[id] = session{username: req.GetUsername(), role: role}
 	a.mu.Unlock()
 
-	tok, err := randomID()
+	tok, err := a.randomID()
 	if err != nil {
 		return nil, errRandom(err)
 	}
@@ -132,7 +134,7 @@ func (a *AuthHandler) GetCurrentUser(ctx context.Context, _ *v1.GetCurrentUserRe
 	if !ok {
 		return nil, connect.NewError(connect.CodeUnauthenticated, "no session")
 	}
-	tok, err := randomID()
+	tok, err := a.randomID()
 	if err != nil {
 		return nil, errRandom(err)
 	}
