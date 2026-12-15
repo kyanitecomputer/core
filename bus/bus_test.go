@@ -8,27 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 
 	"src.kyanite.computer/core/bus"
-	"src.kyanite.computer/core/natscore"
+	"src.kyanite.computer/core/testkit/natstest"
 )
-
-func startServer(t *testing.T) *server.Server {
-	t.Helper()
-	opts := natscore.Options(t.TempDir())
-	opts.Host = "127.0.0.1"
-	opts.Port = -1
-	opts.Websocket.Port = -1
-	opts.NoLog = true
-	srv, err := natscore.Start(opts)
-	if err != nil {
-		t.Fatalf("natscore.Start: %v", err)
-	}
-	t.Cleanup(srv.Shutdown)
-	return srv
-}
 
 func TestOptionsNormalizeDefaults(t *testing.T) {
 	var o bus.Options
@@ -46,14 +30,14 @@ func TestConnectTransportValidation(t *testing.T) {
 	if _, err := bus.Connect(bus.Options{}); !errors.Is(err, bus.ErrNoTransport) {
 		t.Fatalf("no transport err = %v, want ErrNoTransport", err)
 	}
-	srv := startServer(t)
+	srv := natstest.Start(t, natstest.Config{TCP: true})
 	if _, err := bus.Connect(bus.Options{URL: srv.ClientURL(), InProcess: srv}); !errors.Is(err, bus.ErrBothTransports) {
 		t.Fatalf("both transports err = %v, want ErrBothTransports", err)
 	}
 }
 
 func TestConnectInProcessRequestReply(t *testing.T) {
-	srv := startServer(t)
+	srv := natstest.Start(t, natstest.Config{})
 	c, err := bus.Connect(bus.Options{Name: "test-local", InProcess: srv})
 	if err != nil {
 		t.Fatalf("Connect in-process: %v", err)
@@ -81,10 +65,7 @@ func TestConnectInProcessRequestReply(t *testing.T) {
 }
 
 func TestConnectNetworkAndJetStream(t *testing.T) {
-	if _, err := natscore.RegisterRAMStore(8 * 1024 * 1024); err != nil {
-		t.Fatalf("RegisterRAMStore: %v", err)
-	}
-	srv := startServer(t)
+	srv := natstest.Start(t, natstest.Config{TCP: true, Scree: true})
 	c, err := bus.Connect(bus.Options{Name: "test-net", URL: srv.ClientURL()})
 	if err != nil {
 		t.Fatalf("Connect network: %v", err)
@@ -97,7 +78,7 @@ func TestConnectNetworkAndJetStream(t *testing.T) {
 }
 
 func TestCustomInboxPrefixIsolation(t *testing.T) {
-	srv := startServer(t)
+	srv := natstest.Start(t, natstest.Config{})
 	c, err := bus.Connect(bus.Options{Name: "prefixed", InboxPrefix: "_INBOX_alice", InProcess: srv})
 	if err != nil {
 		t.Fatalf("Connect: %v", err)
