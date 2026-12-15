@@ -35,6 +35,7 @@ func buildPlaneAndServer(t *testing.T) (*auth.Plane, *server.Server) {
 	opts := natscore.Options(t.TempDir())
 	opts.NoLog = true
 	opts.DontListen = true
+	opts.Websocket.Port = 0
 	if err := natscore.EnableAuthCallout(opts, natscore.AuthCallout{
 		IssuerPublicKey:  issPub,
 		ServicePublicKey: plane.ServicePublicKey(),
