@@ -62,6 +62,7 @@ type Supervisor struct {
 	mu      sync.Mutex
 	specs   []Spec // registered pre-Run
 	started bool
+	final   Tree // last loop state, set when the loop ends (guarded by mu)
 
 	// runStarted is closed once Run's loop is accepting commands, so live
 	// Add/Stop can wait for the mailbox to exist.
@@ -191,7 +192,7 @@ func (s *Supervisor) Add(spec Spec) error {
 // is an error return from its Run, so it escalates through the parent's normal
 // restart handling — Erlang-style tree escalation.
 func (s *Supervisor) AddSupervisor(child *Supervisor, r Restart) error {
-	return s.Add(Spec{Name: child.name, Start: child.Run, Restart: r})
+	return s.Add(Spec{Name: child.name, Start: child.Run, Restart: r, sub: child})
 }
 
 // Stop cancels the named child and prevents it from restarting. It waits for
@@ -296,6 +297,10 @@ func (s *Supervisor) Run(ctx context.Context) error {
 			ctxDone = nil // closed channel would busy-loop; stop selecting it
 		}
 	}
+
+	s.mu.Lock()
+	s.final = s.loopTree(false)
+	s.mu.Unlock()
 
 	if s.failure != nil {
 		return s.failure
@@ -464,6 +469,8 @@ func (s *Supervisor) handleCommand(c command) {
 		s.spawn(ch)
 		s.live++
 		cmd.reply <- nil
+	case snapshotCommand:
+		cmd.reply <- s.loopTree(true)
 	case stopCommand:
 		ch := s.findActive(cmd.name)
 		if ch == nil {
