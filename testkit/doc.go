@@ -7,6 +7,8 @@
 //
 //   - [src.kyanite.computer/core/testkit/golden] compares output with files
 //     under testdata and rewrites them with -update.
+//   - [src.kyanite.computer/core/testkit/natstest] starts an in-process NATS
+//     server for a test.
 //
 // The org-wide testing guide is TESTING.md in
 // https://github.com/kyanitecomputer/.github.
