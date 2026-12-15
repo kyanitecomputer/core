@@ -3,13 +3,10 @@
 package fsm
 
 import (
-	"flag"
-	"os"
-	"path/filepath"
 	"testing"
-)
 
-var update = flag.Bool("update", false, "update golden export files")
+	"src.kyanite.computer/core/testkit/golden"
+)
 
 func doorLabeler() Labeler[state, trigger] {
 	return Labeler[state, trigger]{
@@ -77,34 +74,13 @@ func powerLabeler() Labeler[pstate, ptrig] {
 	}
 }
 
-func checkGolden(t *testing.T, name, got string) {
-	t.Helper()
-	path := filepath.Join("testdata", name)
-	if *update {
-		if err := os.MkdirAll("testdata", 0o755); err != nil {
-			t.Fatalf("mkdir testdata: %v", err)
-		}
-		if err := os.WriteFile(path, []byte(got), 0o644); err != nil {
-			t.Fatalf("write golden: %v", err)
-		}
-		return
-	}
-	want, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read golden %s (run with -update to create): %v", path, err)
-	}
-	if got != string(want) {
-		t.Fatalf("export mismatch for %s:\n--- got ---\n%s\n--- want ---\n%s", name, got, want)
-	}
-}
-
 func TestExportGolden(t *testing.T) {
 	var trace []string
 	door := doorConfig(t, &trace)
 	power := buildPower(t, &trace)
 
-	checkGolden(t, "door.mmd", door.Mermaid(doorLabeler()))
-	checkGolden(t, "door.dot", door.DOT(doorLabeler()))
-	checkGolden(t, "power.mmd", power.Mermaid(powerLabeler()))
-	checkGolden(t, "power.dot", power.DOT(powerLabeler()))
+	golden.CheckString(t, "door.mmd", door.Mermaid(doorLabeler()))
+	golden.CheckString(t, "door.dot", door.DOT(doorLabeler()))
+	golden.CheckString(t, "power.mmd", power.Mermaid(powerLabeler()))
+	golden.CheckString(t, "power.dot", power.DOT(powerLabeler()))
 }
