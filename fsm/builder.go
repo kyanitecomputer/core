@@ -250,10 +250,7 @@ func (b *Builder[S, T, E]) Build() (*Config[S, T, E], error) {
 	}
 
 	numStates := maxState + 1
-	numTriggers := maxTrigger + 1
-	if numTriggers < 1 {
-		numTriggers = 1
-	}
+	numTriggers := max(maxTrigger+1, 1)
 
 	states := make([]stateInfo[S, T, E], numStates)
 	for s, sb := range b.states {
@@ -301,10 +298,7 @@ func (b *Builder[S, T, E]) Build() (*Config[S, T, E], error) {
 
 	// Deferral: lower per-state declared defers, then propagate down the
 	// ancestor chain so a substate inherits its ancestors' deferrals.
-	deferWords := (numTriggers + 63) / 64
-	if deferWords < 1 {
-		deferWords = 1
-	}
+	deferWords := max((numTriggers+63)/64, 1)
 	declared := make([]uint64, numStates*deferWords)
 	hasDefer := false
 	for s, sb := range b.states {
@@ -316,9 +310,9 @@ func (b *Builder[S, T, E]) Build() (*Config[S, T, E], error) {
 	var deferMask []uint64
 	if hasDefer && len(issues) == 0 {
 		deferMask = make([]uint64, numStates*deferWords)
-		for s := 0; s < numStates; s++ {
+		for s := range numStates {
 			for x := s; x >= 0; x = h.parent[x] {
-				for w := 0; w < deferWords; w++ {
+				for w := range deferWords {
 					deferMask[s*deferWords+w] |= declared[x*deferWords+w]
 				}
 			}

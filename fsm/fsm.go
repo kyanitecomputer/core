@@ -358,7 +358,7 @@ func (i *Instance[S, T, E]) drain(ctx context.Context) error {
 // the remainder stay deferred and are retried on the next state change.
 func (i *Instance[S, T, E]) reofferDeferred() {
 	n := i.dlen
-	for k := 0; k < n; k++ {
+	for range n {
 		if i.qlen >= len(i.queue) {
 			return
 		}

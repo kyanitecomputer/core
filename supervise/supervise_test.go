@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -430,12 +431,7 @@ func TestEventStream(t *testing.T) {
 }
 
 func hasKind(ks []EventKind, want EventKind) bool {
-	for _, k := range ks {
-		if k == want {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(ks, want)
 }
 
 func TestNoLeaks(t *testing.T) {
@@ -513,12 +509,7 @@ func (h *recordHandler) sawError(substr string) bool {
 func (h *recordHandler) sawEvent(kind string) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, k := range h.kindsL {
-		if k == kind {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(h.kindsL, kind)
 }
 
 func (h *recordHandler) errors() []string {

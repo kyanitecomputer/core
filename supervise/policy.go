@@ -101,10 +101,7 @@ func (b Backoff) next(prev time.Duration) time.Duration {
 	if span <= 0 {
 		return bb.Base
 	}
-	d := time.Duration(rand.N(span)) + bb.Base
-	if d > bb.Cap {
-		d = bb.Cap
-	}
+	d := min(time.Duration(rand.N(span))+bb.Base, bb.Cap)
 	return d
 }
 

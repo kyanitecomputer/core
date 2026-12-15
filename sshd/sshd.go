@@ -266,7 +266,7 @@ func loadAuthorizedKeys(store KeyStore) []gossh.PublicKey {
 		return nil
 	}
 	var keys []gossh.PublicKey
-	for _, line := range strings.Split(string(raw), "\n") {
+	for line := range strings.SplitSeq(string(raw), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
