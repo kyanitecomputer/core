@@ -29,6 +29,7 @@ go get src.kyanite.computer/core
 | `service` | Supervised-service contract |
 | `operator` | Assembles the device microkernel on top of `supervise` |
 | `bus` | Auth-aware managed NATS connection, micro-service helpers, JetStream streams |
+| `bus/natsrpc` | Unary ConnectRPC over NATS: serve a `connect.Server` on the bus, and a client transport for generated clients |
 | `natscore` | Embedded NATS core configuration |
 | `auth` | Capability-to-permission policy, per-boot NKey registry, JWT issuance, callout |
 | `mgmt` | Management-plane bootstrap |
@@ -38,6 +39,7 @@ go get src.kyanite.computer/core
 | `ramnor` | RAM-backed block device for Scree |
 | `console` | Shared interactive console |
 | `sshd` | Shared SSH management server |
+| `rpc` | The node's transport-agnostic ConnectRPC server: service registrars, interceptor chain, call timeout cap |
 | `webui` | ConnectRPC management UI mux, HTTPS serving, SPA hosting |
 
 ## Architecture
