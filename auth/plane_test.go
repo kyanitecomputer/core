@@ -93,34 +93,16 @@ func TestPlaneLocalActorsAuthorizedAndDelivered(t *testing.T) {
 }
 
 // TestPlaneDeniesUnregisteredActor checks that a connection whose NKey is not
-// registered is denied by the callout, so the connect fails rather than
-// succeeding with no permissions.
-//
-// Over TCP the client gets the server's "Authorization Violation" at once. Over
-// the in-process transport it does not. nats.go sends CONNECT and PING in two
-// writes, and the server answers a refused CONNECT with an error before it has
-// read the PING. A net.Pipe has no buffer, so both sides block in a write until
-// the server's write deadline closes the pipe, and the client sees a closed pipe
-// instead of the authorization error. The row for it accepts any error and
-// shortens the write deadline, so the test stays fast; it should expect
-// nats.ErrAuthorization once nats-server or nats.go stops blocking on the pipe.
+// registered is denied by the callout, so the connect fails with an
+// authorization error rather than succeeding with no permissions.
 func TestPlaneDeniesUnregisteredActor(t *testing.T) {
 	tests := []struct {
 		name      string
 		cfg       natstest.Config
 		inProcess bool
-		wantErr   error // matched with errors.Is; nil means any error
 	}{
-		{
-			name:    "tcp",
-			cfg:     natstest.Config{TCP: true},
-			wantErr: nats.ErrAuthorization,
-		},
-		{
-			name:      "in process",
-			cfg:       natstest.Config{WriteDeadline: 100 * time.Millisecond},
-			inProcess: true,
-		},
+		{name: "tcp", cfg: natstest.Config{TCP: true}},
+		{name: "in process", cfg: natstest.Config{}, inProcess: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -141,8 +123,8 @@ func TestPlaneDeniesUnregisteredActor(t *testing.T) {
 				conn.Close()
 				t.Fatal("unregistered actor was allowed to connect")
 			}
-			if tt.wantErr != nil && !errors.Is(err, tt.wantErr) {
-				t.Errorf("connect error = %v, want %v", err, tt.wantErr)
+			if !errors.Is(err, nats.ErrAuthorization) {
+				t.Errorf("connect error = %v, want %v", err, nats.ErrAuthorization)
 			}
 
 			// A refusal for any other reason, such as a callout that never
