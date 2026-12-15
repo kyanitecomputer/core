@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-package natscore
+package natscore_test
 
 import (
 	"testing"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
+
+	"src.kyanite.computer/core/natscore"
+	"src.kyanite.computer/core/testkit/natstest"
 )
 
 func TestEnableAuthCalloutBypassConnects(t *testing.T) {
@@ -21,35 +24,20 @@ func TestEnableAuthCalloutBypassConnects(t *testing.T) {
 	}
 	issPub, _ := issKP.PublicKey()
 
-	opts := Options(t.TempDir())
-	opts.NoLog = true
-	// Pure-IPC node: no network listeners, in-process transport only.
-	opts.DontListen = true
-	opts.Websocket.Port = 0
-	if err := EnableAuthCallout(opts, AuthCallout{IssuerPublicKey: issPub, ServicePublicKey: svcPub}); err != nil {
-		t.Fatalf("EnableAuthCallout: %v", err)
-	}
-
-	srv, err := Start(opts)
-	if err != nil {
-		t.Fatalf("Start: %v", err)
-	}
-	t.Cleanup(srv.Shutdown)
+	srv := natstest.Start(t, natstest.Config{
+		Callout: &natscore.AuthCallout{IssuerPublicKey: issPub, ServicePublicKey: svcPub},
+	})
 
 	// The auth_users bypass identity connects in-process without a callout.
-	nc, err := nats.Connect("", nats.InProcessServer(srv), nats.Nkey(svcPub, svcKP.Sign))
-	if err != nil {
-		t.Fatalf("bypass connect: %v", err)
-	}
-	t.Cleanup(nc.Close)
+	nc := srv.Connect(t, nats.Nkey(svcPub, svcKP.Sign))
 	if !nc.IsConnected() {
 		t.Fatal("bypass user not connected")
 	}
 }
 
 func TestEnableAuthCalloutValidation(t *testing.T) {
-	opts := Options(t.TempDir())
-	if err := EnableAuthCallout(opts, AuthCallout{}); err == nil {
+	opts := natscore.Options(t.TempDir())
+	if err := natscore.EnableAuthCallout(opts, natscore.AuthCallout{}); err == nil {
 		t.Fatal("expected error for missing keys")
 	}
 }

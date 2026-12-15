@@ -1,4 +1,4 @@
-package natscore
+package natscore_test
 
 import (
 	"encoding/json"
@@ -6,16 +6,21 @@ import (
 	"time"
 
 	"github.com/nats-io/nats.go"
+
+	"src.kyanite.computer/core/natscore"
+	"src.kyanite.computer/core/testkit/natstest"
 )
 
+// TestStartAcceptsClient tests Start itself, so it starts the server by hand
+// instead of with natstest.
 func TestStartAcceptsClient(t *testing.T) {
-	opts := Options(t.TempDir())
+	opts := natscore.Options(t.TempDir())
 	opts.Host = "127.0.0.1"
 	opts.Port = -1
-	opts.Websocket.Port = -1
+	opts.Websocket.Port = 0
 	opts.NoLog = true
 
-	srv, err := Start(opts)
+	srv, err := natscore.Start(opts)
 	if err != nil {
 		t.Fatalf("Start() error = %v", err)
 	}
@@ -29,27 +34,8 @@ func TestStartAcceptsClient(t *testing.T) {
 }
 
 func TestScreeJetStreamStore(t *testing.T) {
-	if _, err := RegisterRAMStore(8 * 1024 * 1024); err != nil {
-		t.Fatalf("RegisterRAMStore() error = %v", err)
-	}
-
-	opts := Options(t.TempDir())
-	opts.Host = "127.0.0.1"
-	opts.Port = -1
-	opts.Websocket.Port = -1
-	opts.NoLog = true
-
-	srv, err := Start(opts)
-	if err != nil {
-		t.Fatalf("Start() error = %v", err)
-	}
-	t.Cleanup(srv.Shutdown)
-
-	nc, err := nats.Connect(srv.ClientURL())
-	if err != nil {
-		t.Fatalf("nats.Connect() error = %v", err)
-	}
-	t.Cleanup(nc.Close)
+	srv := natstest.Start(t, natstest.Config{Scree: true})
+	nc := srv.Connect(t)
 
 	js, err := nc.JetStream()
 	if err != nil {
