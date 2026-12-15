@@ -75,7 +75,7 @@ func computeHierarchy(numStates int, parentOf, initialOf []int, directlyEntered 
 
 	// Detect parent cycles before any unbounded parent walk.
 	cyclic := false
-	for s := 0; s < numStates; s++ {
+	for s := range numStates {
 		steps := 0
 		for x := s; parentOf[x] >= 0; {
 			x = parentOf[x]
@@ -91,17 +91,14 @@ func computeHierarchy(numStates int, parentOf, initialOf []int, directlyEntered 
 		}
 	}
 
-	h.wordsPerState = (numStates + 63) / 64
-	if h.wordsPerState < 1 {
-		h.wordsPerState = 1
-	}
+	h.wordsPerState = max((numStates+63)/64, 1)
 	h.ancestors = make([]uint64, numStates*h.wordsPerState)
 	if cyclic {
 		// Bail out before the unbounded walks below; Build reports the issue.
 		return h
 	}
 
-	for s := 0; s < numStates; s++ {
+	for s := range numStates {
 		d := 0
 		for x := s; parentOf[x] >= 0; {
 			x = parentOf[x]
@@ -114,7 +111,7 @@ func computeHierarchy(numStates int, parentOf, initialOf []int, directlyEntered 
 	}
 
 	hasChildren := make([]bool, numStates)
-	for s := 0; s < numStates; s++ {
+	for s := range numStates {
 		if parentOf[s] >= 0 {
 			hasChildren[parentOf[s]] = true
 		}
@@ -122,7 +119,7 @@ func computeHierarchy(numStates int, parentOf, initialOf []int, directlyEntered 
 	h.hasChildren = hasChildren
 
 	// An initial substate must be a direct child of the state declaring it.
-	for s := 0; s < numStates; s++ {
+	for s := range numStates {
 		if initialOf[s] >= 0 && parentOf[initialOf[s]] != s {
 			*issues = append(*issues, fmt.Sprintf(
 				"fsm: initial substate %d of state %d is not a direct child", initialOf[s], s))
@@ -131,7 +128,7 @@ func computeHierarchy(numStates int, parentOf, initialOf []int, directlyEntered 
 
 	// A composite state that is directly entered must resolve to a leaf via
 	// initial transitions; every composite along that descent needs an initial.
-	for s := 0; s < numStates; s++ {
+	for s := range numStates {
 		if !directlyEntered[s] {
 			continue
 		}
@@ -150,7 +147,7 @@ func computeHierarchy(numStates int, parentOf, initialOf []int, directlyEntered 
 		}
 	}
 
-	for s := 0; s < numStates; s++ {
+	for s := range numStates {
 		for x := s; x >= 0; x = parentOf[x] {
 			h.ancestors[s*h.wordsPerState+x/64] |= 1 << (uint(x) % 64)
 		}

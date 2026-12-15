@@ -23,6 +23,7 @@ package auth
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -201,10 +202,8 @@ func appendSubst(dst []string, r *strings.Replacer, templates []string) []string
 
 // appendUnique appends s to dst only if not already present.
 func appendUnique(dst []string, s string) []string {
-	for _, e := range dst {
-		if e == s {
-			return dst
-		}
+	if slices.Contains(dst, s) {
+		return dst
 	}
 	return append(dst, s)
 }

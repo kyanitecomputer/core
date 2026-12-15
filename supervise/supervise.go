@@ -260,10 +260,7 @@ func (s *Supervisor) Run(ctx context.Context) error {
 	// race a concurrent Add; started is then flipped so subsequent Adds route
 	// through the mailbox.
 	s.mu.Lock()
-	bufsz := 2 * len(s.specs)
-	if bufsz < 1 {
-		bufsz = 1
-	}
+	bufsz := max(2*len(s.specs), 1)
 	s.exitCh = make(chan exitMsg, bufsz)
 	s.cmdCh = make(chan command)
 	s.children = make(map[childID]*child, len(s.specs))
@@ -603,10 +600,7 @@ func (s *Supervisor) rearm() {
 		s.timer.Stop()
 		return
 	}
-	d := earliest.Sub(s.now())
-	if d < 0 {
-		d = 0
-	}
+	d := max(earliest.Sub(s.now()), 0)
 	s.timer.Reset(d)
 }
 
