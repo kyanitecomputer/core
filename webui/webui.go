@@ -4,8 +4,9 @@
 //
 // Transport note: serving currently uses the standard library net/http server
 // on top of TamaGo's net.SocketFunc, which routes through the lneto TCP/IP
-// stack on bare metal. ConnectRPC handlers are stdlib http.Handlers and the
-// auth/user RPCs are unary, so HTTP/1.1 is sufficient.
+// stack on bare metal. The ConnectRPC services (connect-go v2) are mounted on
+// the mux with connecthttp.Mount and the auth/user RPCs are unary, so HTTP/1.1
+// is sufficient.
 //
 // TODO(lneto): migrate the HTTP serving layer from net/http to lneto-native
 // (httpraw) once the ConnectRPC-over-lneto path is hardened, so the whole
@@ -21,6 +22,9 @@ import (
 	"net/http"
 	"time"
 
+	"connectrpc.com/connect/v2"
+	"connectrpc.com/connect/v2/connecthttp"
+
 	"src.kyanite.computer/schema/gen/go/schema/v1/schemav1connect"
 )
 
@@ -28,13 +32,32 @@ import (
 // (facet-backend-contract §3.1: /api/connect/schema.v1.<Service>/<Method>).
 const connectBase = "/api/connect"
 
+// prefixMux mounts connecthttp routes under prefix, stripping it again before
+// the request reaches the Connect handler.
+type prefixMux struct {
+	mux    *http.ServeMux
+	prefix string
+}
+
+func (m prefixMux) Handle(pattern string, h http.Handler) {
+	m.mux.Handle(m.prefix+pattern, http.StripPrefix(m.prefix, h))
+}
+
+// mountConnect registers the ConnectRPC services on mux under prefix.
+func mountConnect(mux *http.ServeMux, prefix string, auth schemav1connect.AuthServiceHandler) {
+	server := connect.NewServer()
+	if auth != nil {
+		schemav1connect.RegisterAuthServiceHandler(server, auth)
+	}
+	connecthttp.Mount(prefixMux{mux: mux, prefix: prefix}, server)
+}
+
 // Mux builds the management HTTP handler. It mounts the provided ConnectRPC
 // service handlers; the embedded SPA and additional services are added as the
 // core grows.
 func Mux(auth schemav1connect.AuthServiceHandler) *http.ServeMux {
 	mux := http.NewServeMux()
-	authPath, authHandler := schemav1connect.NewAuthServiceHandler(auth)
-	mux.Handle(authPath, authHandler)
+	mountConnect(mux, "", auth)
 	return mux
 }
 
@@ -45,10 +68,7 @@ func Mux(auth schemav1connect.AuthServiceHandler) *http.ServeMux {
 // over TLS on :443.
 func Handler(auth schemav1connect.AuthServiceHandler, assets fs.FS) http.Handler {
 	mux := http.NewServeMux()
-	if auth != nil {
-		p, h := schemav1connect.NewAuthServiceHandler(auth)
-		mux.Handle(connectBase+p, http.StripPrefix(connectBase, h))
-	}
+	mountConnect(mux, connectBase, auth)
 	if assets != nil {
 		mux.Handle("/", SPAHandler(assets))
 	}

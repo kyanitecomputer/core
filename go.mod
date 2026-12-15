@@ -3,7 +3,7 @@ module src.kyanite.computer/core
 go 1.27
 
 require (
-	connectrpc.com/connect v1.21.1
+	connectrpc.com/connect/v2 v2.2.0
 	github.com/nats-io/jwt/v2 v2.8.3
 	github.com/nats-io/nats-server/v2 v2.12.1
 	github.com/nats-io/nats.go v1.55.0
@@ -14,7 +14,7 @@ require (
 	go.opentelemetry.io/otel/trace v1.42.0
 	golang.org/x/crypto v0.58.0
 	google.golang.org/protobuf v1.36.12
-	src.kyanite.computer/schema/gen/go v0.0.0-20260915091011-d647b8c494b0
+	src.kyanite.computer/schema/gen/go v0.0.0-20261215205830-f073ae29b865
 	src.kyanite.computer/scree v0.0.0-20261215004007-1f97c7916cf7
 	src.kyanite.computer/scree/jetstream v0.0.0-20261215004007-1f97c7916cf7
 )
@@ -23,6 +23,7 @@ require (
 	buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.11-20260415201107-50325440f8f2.1 // indirect
 	github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+	github.com/coder/websocket v1.8.15 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/google/go-tpm v0.9.8 // indirect

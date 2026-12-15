@@ -1,11 +1,13 @@
 buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.11-20260415201107-50325440f8f2.1 h1:s6hzCXtND/ICdGPTMGk7C+/BFlr2Jg5GyH0NKf4XGXg=
 buf.build/gen/go/bufbuild/protovalidate/protocolbuffers/go v1.36.11-20260415201107-50325440f8f2.1/go.mod h1:tvtbpgaVXZX4g6Pn+AnzFycuRK3MOz5HJfEGeEllXYM=
-connectrpc.com/connect v1.21.1 h1:h2kacdlzXpZU2OQFSv98xkjYXNUSr/ptxmGVbS/+CRM=
-connectrpc.com/connect v1.21.1/go.mod h1:fhMcVJ5w6r/yTYhnkEbW6+sIF7OZ5Ay7KYgmfebh2ek=
+connectrpc.com/connect/v2 v2.2.0 h1:XAVqW0onPSDdaktOmetX57dihVhpBE6VEtzPgoDgUfw=
+connectrpc.com/connect/v2 v2.2.0/go.mod h1:fdsnNGYs0GgxGFVU/kqQARYcIlfcsJfffEkTFr/LHNg=
 github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op h1:TfLnk/It42eZEgaWL/e+xBKBAhX9ru4mRn2+0Xeukmc=
 github.com/antithesishq/antithesis-sdk-go v0.9.0-default-no-op/go.mod h1:FQyySiasQQM8735Ddel3MRojmy4dA1IqCeyJ5jmPMbI=
 github.com/cespare/xxhash/v2 v2.3.0 h1:UL815xU9SqsFlibzuggzjXhog7bL6oX9BbNZnL2UFvs=
 github.com/cespare/xxhash/v2 v2.3.0/go.mod h1:VGX0DQ3Q6kWi7AoAeZDth3/j3BFtOZR5XLFGgcrjCOs=
+github.com/coder/websocket v1.8.15 h1:6B2JPeOGlpff2Uz6vOEH1Vzpi0iUz20A+lPVhPHtNUA=
+github.com/coder/websocket v1.8.15/go.mod h1:NX3SzP+inril6yawo5CQXx8+fk145lPDC6pumgx0mVg=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/go-logr/logr v1.2.2/go.mod h1:jdQByPbusPIv2/zmleS9BjJVeZ6kBagPoEUsqbVz/1A=
@@ -66,8 +68,8 @@ google.golang.org/protobuf v1.36.12 h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fw
 google.golang.org/protobuf v1.36.12/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
 gopkg.in/yaml.v3 v3.0.1 h1:fxVm/GzAzEWqLHuvctI91KS9hhNmmWOoWu0XTYJS7CA=
 gopkg.in/yaml.v3 v3.0.1/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
-src.kyanite.computer/schema/gen/go v0.0.0-20260915091011-d647b8c494b0 h1:0g7+gjJhxHZWNs7rgcb5gg29UR1l7hlZ49jlB4N8ANQ=
-src.kyanite.computer/schema/gen/go v0.0.0-20260915091011-d647b8c494b0/go.mod h1:SwRsD0/pbCIa88uifDOkIsBx2wqme9iTt5/cjoz/NAc=
+src.kyanite.computer/schema/gen/go v0.0.0-20261215205830-f073ae29b865 h1:2rKZ1h9ZsPx+XwhztaPhGffFnWzqDN1V8FB9Kb+UjiE=
+src.kyanite.computer/schema/gen/go v0.0.0-20261215205830-f073ae29b865/go.mod h1:07a7Vrp33XvdHBTqMiEto2o7/lQSnIPO7ORlyEoTlMA=
 src.kyanite.computer/scree v0.0.0-20261215004007-1f97c7916cf7 h1:tTG5WRxNRxMM1QE+gZ3YODKK+U+/yK0fJaPNL7xUi54=
 src.kyanite.computer/scree v0.0.0-20261215004007-1f97c7916cf7/go.mod h1:96m3iP58pNMQE/nite6SIenXu2KTckc0Mb6EM0jWQn0=
 src.kyanite.computer/scree/jetstream v0.0.0-20261215004007-1f97c7916cf7 h1:tnQzOS3aNyAyiUgKXDhVgJ8HNpjlr0jD5+AccO4aNAs=
