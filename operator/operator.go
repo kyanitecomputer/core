@@ -118,30 +118,19 @@ func (c *Config) normalize() {
 // [New].
 type Operator struct {
 	cfg Config
+	sup *supervise.Supervisor
 }
 
 // New returns an Operator configured by cfg. Unset fields are filled from
 // [DefaultConfig].
+//
+// The supervision tree is assembled here, so [Operator.Tree] can describe the
+// services before Run starts them. The supervisor logs through slog.Default()
+// as set at this point, so initialise telemetry before calling New.
 func New(cfg Config) *Operator {
 	cfg.normalize()
-	return &Operator{cfg: cfg}
-}
-
-// Name returns the operator's configured name.
-func (o *Operator) Name() string { return o.cfg.Name }
-
-// Run applies the optional memory limit, registers every configured service
-// with a [supervise.Supervisor], and runs it until ctx is cancelled. A panic,
-// Goexit, or error in one service never propagates to the others: the
-// supervisor contains and restarts it per its policy. Run returns the
-// supervisor's result (ctx.Err() on graceful shutdown).
-func (o *Operator) Run(ctx context.Context) error {
-	if o.cfg.MemoryLimit > 0 {
-		debug.SetMemoryLimit(o.cfg.MemoryLimit)
-	}
-
-	sup := supervise.New(o.cfg.Name, supervise.WithDefaultBackoff(o.cfg.Backoff))
-	for _, s := range o.cfg.Services {
+	sup := supervise.New(cfg.Name, supervise.WithDefaultBackoff(cfg.Backoff))
+	for _, s := range cfg.Services {
 		if s.Service == nil {
 			continue
 		}
@@ -151,8 +140,30 @@ func (o *Operator) Run(ctx context.Context) error {
 			Restart: s.Restart,
 		})
 	}
-	return sup.Run(ctx)
+	return &Operator{cfg: cfg, sup: sup}
 }
+
+// Name returns the operator's configured name.
+func (o *Operator) Name() string { return o.cfg.Name }
+
+// Run applies the optional memory limit and runs the supervisor holding every
+// configured service until ctx is cancelled. An Operator runs once. A panic,
+// Goexit, or error in one service never propagates to the others: the
+// supervisor contains and restarts it per its policy. Run returns the
+// supervisor's result (ctx.Err() on graceful shutdown).
+func (o *Operator) Run(ctx context.Context) error {
+	if o.cfg.MemoryLimit > 0 {
+		debug.SetMemoryLimit(o.cfg.MemoryLimit)
+	}
+
+	return o.sup.Run(ctx)
+}
+
+// Tree describes the supervised services as data: their names, restart
+// policies and current states. Before Run every service is idle; while it
+// runs the states are the supervisor's own; after it returned they are final.
+// Safe to call from any goroutine.
+func (o *Operator) Tree() supervise.Tree { return o.sup.Snapshot() }
 
 // Start satisfies [service.Service] so an Operator can be nested as a child of
 // another supervisor. It is equivalent to [Operator.Run].
