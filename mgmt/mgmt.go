@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
 // Package mgmt bootstraps a Kyanite node's management plane: the embedded NATS
 // server (natscore) with JetStream backed by Scree, the auth callout plane

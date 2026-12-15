@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
 // Package keys defines the single, shared attribute-key vocabulary used across
 // the Kyanite telemetry surface — structured logs (log/slog) and, later, trace

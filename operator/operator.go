@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
 // Package operator assembles and runs a Kyanite device microkernel: a
 // declarative set of services supervised together with panic/Goexit containment

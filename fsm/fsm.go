@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
 // Package fsm is a generic, compiled, allocation-free finite state machine for
 // embedded Go (TamaGo bare metal and constrained userland). It adopts the UML

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
 // Package supervise is a stdlib-only, actor-model supervision tree for Go 1.27.
 //

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
 // Package otelbridge adapts an fsm machine to OpenTelemetry tracing. It is the
 // only fsm package that imports OpenTelemetry, keeping fsm core fit for TamaGo

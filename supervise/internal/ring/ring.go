@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
 // Package ring is a fixed-size generic ring buffer used by supervise for
 // restart-intensity windows and (later) the event backlog. It is allocation
