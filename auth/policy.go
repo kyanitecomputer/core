@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
 // Package auth is the Kyanite authorization plane: the single audited decision
 // point that governs every NATS connection on a node (in-process IPC, the

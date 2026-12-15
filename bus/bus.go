@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
 // Package bus is the Kyanite client-side messaging layer over the embedded NATS
 // server (see core/natscore for the server). It gives supervise children a

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-3-Clause
+// SPDX-License-Identifier: Apache-2.0 OR MIT
 
 // Package slogbridge adapts an fsm machine to structured logging with log/slog.
 // It logs one record per completed transition at Debug. Trace and span IDs are
