@@ -11,3 +11,4 @@ coverage.*
 # Editor / OS
 .DS_Store
 *.swp
+.hegel/
