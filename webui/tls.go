@@ -136,13 +136,10 @@ func ListenAndServeTLS(ctx context.Context, port uint16, h http.Handler, cert tl
 	if err != nil {
 		return fmt.Errorf("webui: listen :%d: %w", port, err)
 	}
-	srv := &http.Server{
-		Handler:           h,
-		ReadHeaderTimeout: 10 * time.Second,
-		TLSConfig: &tls.Config{
-			Certificates: []tls.Certificate{cert},
-			MinVersion:   tls.VersionTLS12,
-		},
+	srv := newHTTPServer(h)
+	srv.TLSConfig = &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
 	}
 	go func() {
 		<-ctx.Done()
