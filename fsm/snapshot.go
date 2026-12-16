@@ -28,7 +28,7 @@ func (i *Instance[S, T, E]) Snapshot() Snapshot[S] {
 	var def []uint8
 	if i.dlen > 0 {
 		def = make([]uint8, i.dlen)
-		for k := 0; k < i.dlen; k++ {
+		for k := range i.dlen {
 			def[k] = uint8(i.deferred[(i.dhead+k)%len(i.deferred)].t)
 		}
 	}
@@ -92,7 +92,7 @@ func (c *Config[S, T, E]) computeVersion() uint32 {
 	wr(uint64(c.numStates))
 	wr(uint64(c.numTriggers))
 
-	for s := 0; s < c.numStates; s++ {
+	for s := range c.numStates {
 		wr(uint64(uint32(c.parent[s])))
 		wr(uint64(uint32(c.initialSub[s])))
 		wr(uint64(c.timeoutDur[s]))
@@ -101,8 +101,8 @@ func (c *Config[S, T, E]) computeVersion() uint32 {
 	for _, w := range c.deferMask {
 		wr(w)
 	}
-	for s := 0; s < c.numStates; s++ {
-		for t := 0; t < c.numTriggers; t++ {
+	for s := range c.numStates {
+		for t := range c.numTriggers {
 			cl := c.cell(s, t)
 			wr(uint64(len(cl.candidates)))
 			for k := range cl.candidates {

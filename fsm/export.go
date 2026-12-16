@@ -36,7 +36,7 @@ func (l Labeler[S, T]) TriggerName(t T) string {
 
 func (c *Config[S, T, E]) roots() []int {
 	var r []int
-	for s := 0; s < c.numStates; s++ {
+	for s := range c.numStates {
 		if c.parent[s] < 0 {
 			r = append(r, s)
 		}
@@ -46,7 +46,7 @@ func (c *Config[S, T, E]) roots() []int {
 
 func (c *Config[S, T, E]) children(p int) []int {
 	var ch []int
-	for s := 0; s < c.numStates; s++ {
+	for s := range c.numStates {
 		if c.parent[s] == p {
 			ch = append(ch, s)
 		}
@@ -55,7 +55,7 @@ func (c *Config[S, T, E]) children(p int) []int {
 }
 
 func (c *Config[S, T, E]) composite(s int) bool {
-	for x := 0; x < c.numStates; x++ {
+	for x := range c.numStates {
 		if c.parent[x] == s {
 			return true
 		}
@@ -113,8 +113,8 @@ type candidateEdge struct {
 // order.
 func (c *Config[S, T, E]) edges(l Labeler[S, T]) []candidateEdge {
 	var out []candidateEdge
-	for s := 0; s < c.numStates; s++ {
-		for t := 0; t < c.numTriggers; t++ {
+	for s := range c.numStates {
+		for t := range c.numTriggers {
 			cl := c.cell(s, t)
 			for k := range cl.candidates {
 				cand := &cl.candidates[k]
