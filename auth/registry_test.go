@@ -2,7 +2,10 @@
 
 package auth
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 func TestRegistryRegisterLookup(t *testing.T) {
 	r := NewLocalRegistry()
@@ -21,13 +24,13 @@ func TestRegistryRegisterLookup(t *testing.T) {
 
 func TestRegistryRejectsEmptyAndDuplicate(t *testing.T) {
 	r := NewLocalRegistry()
-	if err := r.Register("", Principal{}); err != ErrEmptyKey {
+	if err := r.Register("", Principal{}); !errors.Is(err, ErrEmptyKey) {
 		t.Fatalf("empty key err = %v, want ErrEmptyKey", err)
 	}
 	if err := r.Register("Ubbb", Principal{Name: "a"}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	if err := r.Register("Ubbb", Principal{Name: "b"}); err != ErrKeyRegistered {
+	if err := r.Register("Ubbb", Principal{Name: "b"}); !errors.Is(err, ErrKeyRegistered) {
 		t.Fatalf("dup err = %v, want ErrKeyRegistered", err)
 	}
 }
@@ -49,7 +52,7 @@ func TestRegistryRevokeHygiene(t *testing.T) {
 		t.Fatal("key not tombstoned after revoke")
 	}
 	// A revoked per-boot key value must never be reusable.
-	if err := r.Register("Uccc", Principal{Name: "svc2"}); err != ErrKeyRevoked {
+	if err := r.Register("Uccc", Principal{Name: "svc2"}); !errors.Is(err, ErrKeyRevoked) {
 		t.Fatalf("reuse err = %v, want ErrKeyRevoked", err)
 	}
 	if r.Len() != 0 {
