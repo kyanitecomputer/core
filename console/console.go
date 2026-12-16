@@ -376,11 +376,12 @@ func (s *Shell) addHistory(line string) {
 }
 
 func (s *Shell) histUp(line []byte, pos int) ([]byte, int) {
-	if pos < 0 {
+	switch {
+	case pos < 0:
 		pos = 0
-	} else if pos < s.histLen-1 {
+	case pos < s.histLen-1:
 		pos++
-	} else {
+	default:
 		return line, pos
 	}
 	entry := s.history[(s.histIdx-1-pos+historySize)%historySize]
