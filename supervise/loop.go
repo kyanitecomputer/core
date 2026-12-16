@@ -1,0 +1,450 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+package supervise
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"src.kyanite.computer/core/supervise/internal/ring"
+)
+
+// loop is the actor of one Run. Its fields are read and written only by the
+// goroutine that called Run, after newLoop returned; everything else talks to
+// it through the exit and command channels.
+type loop struct {
+	sup  *Supervisor
+	cfg  Config
+	path string
+	sh   *shared
+
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	done   chan struct{} // closed when Run is over; unblocks every sender
+	exitCh chan exitMsg
+	cmdCh  chan command
+	timer  *time.Timer
+
+	children map[childID]*child
+	order    []childID
+	nextID   childID
+	active   int // children the loop still waits for
+	shutting bool
+	failure  error
+}
+
+// command is a request delivered to the loop by Add, Stop or Snapshot.
+type command interface{ isCommand() }
+
+type addCommand struct {
+	spec  Spec
+	reply chan error
+}
+
+type stopCommand struct {
+	name  string
+	reply chan error
+}
+
+func (addCommand) isCommand()  {}
+func (stopCommand) isCommand() {}
+
+func newLoop(s *Supervisor, parent context.Context) *loop {
+	l := &loop{
+		sup:      s,
+		cfg:      s.cfg,
+		path:     s.path,
+		sh:       s.shared,
+		done:     make(chan struct{}),
+		exitCh:   make(chan exitMsg),
+		cmdCh:    make(chan command),
+		children: make(map[childID]*child, len(s.specs)),
+		timer:    time.NewTimer(time.Hour),
+	}
+	l.timer.Stop()
+	// Children see the parent's values but not its cancellation: the loop
+	// cancels them itself, so that the cause is ErrShutdown and not the
+	// parent's.
+	l.ctx, l.cancel = context.WithCancelCause(context.WithoutCancel(parent))
+	return l
+}
+
+// run is the supervisor loop. It returns when no child is left to wait for.
+func (l *loop) run(parent context.Context) {
+	defer l.timer.Stop()
+	parentDone, ctxDone := parent.Done(), l.ctx.Done()
+	for l.active > 0 {
+		l.rearm()
+		select {
+		case m := <-l.exitCh:
+			l.handleExit(m)
+		case c := <-l.cmdCh:
+			l.handleCommand(c)
+		case <-l.timer.C:
+			l.handleTimer()
+		case <-parentDone:
+			l.beginShutdown()
+			parentDone = nil // a closed channel would spin the loop
+		case <-ctxDone:
+			l.beginShutdown()
+			ctxDone = nil
+		}
+	}
+}
+
+// createChild registers a child record for spec without starting it.
+func (l *loop) createChild(spec Spec) *child {
+	l.nextID++
+	c := &child{id: l.nextID, spec: spec}
+	if l.cfg.Intensity.enabled() {
+		c.restarts = ring.New[time.Time](l.cfg.Intensity.MaxRestarts)
+	}
+	l.children[c.id] = c
+	l.order = append(l.order, c.id)
+	return c
+}
+
+// spawn starts a new incarnation of c in a guarded goroutine.
+func (l *loop) spawn(c *child) {
+	ctx, cancel := context.WithCancelCause(l.ctx)
+	c.cancel = cancel
+	c.gen++
+	c.starts++
+	c.state = stRunning
+	c.startedAt = time.Now()
+	id, gen, spec := c.id, c.gen, c.spec
+	exitCh, done := l.exitCh, l.done
+
+	l.emit(Event{Kind: EventStarted, Child: spec.Name})
+	l.sh.guard(ctx, spec.Name, l.path+"/"+spec.Name, spec.PanicOnFault, spec.Start, func(err error) {
+		cancel(nil) // release the context from its parent
+		select {
+		case exitCh <- exitMsg{id: id, gen: gen, err: err}:
+		case <-done:
+		}
+	})
+}
+
+// handleExit processes one child exit message.
+func (l *loop) handleExit(m exitMsg) {
+	c := l.children[m.id]
+	if c == nil {
+		return
+	}
+	if m.gen != c.gen || c.state == stAbandoned {
+		// The goroutine of an incarnation the loop already gave up on.
+		l.emit(Event{Kind: EventLateReap, Child: c.spec.Name, Err: m.err})
+		return
+	}
+
+	l.emit(Event{Kind: EventExited, Child: c.spec.Name, Err: m.err})
+
+	if c.state == stStopping {
+		if c.restartPending {
+			// Cancelled as part of a group restart and now quiesced; wait for
+			// the rest of the affected set, then respawn together.
+			c.state = stQuiesced
+			l.maybeGroupRespawn()
+			return
+		}
+		c.state = stDone
+		l.active--
+		return
+	}
+
+	if !shouldRestart(c.spec.Restart, m.err) {
+		c.state = stDone
+		l.active--
+		l.emit(Event{Kind: EventStopped, Child: c.spec.Name})
+		return
+	}
+
+	if l.intensityExceeded(c) {
+		l.failure = &IntensityError{
+			Child:    c.spec.Name,
+			Restarts: l.cfg.Intensity.MaxRestarts,
+			Window:   l.cfg.Intensity.Window,
+		}
+		l.emit(Event{Kind: EventIntensity, Child: c.spec.Name, Err: l.failure})
+		c.state = stDone
+		l.active--
+		l.cancel(l.failure) // escalate: shut the rest down
+		return
+	}
+
+	l.sh.restarts.Add(1)
+	l.beginRestart(c, m.err)
+}
+
+// shouldRestart applies a restart policy to an exit reason.
+func shouldRestart(r Restart, err error) bool {
+	switch r {
+	case Permanent:
+		return true
+	case Transient:
+		return err != nil
+	default: // Temporary
+		return false
+	}
+}
+
+// intensityExceeded records a restart of c and reports whether it is one too
+// many within the intensity window.
+func (l *loop) intensityExceeded(c *child) bool {
+	if c.restarts == nil {
+		return false
+	}
+	now := time.Now()
+	if c.restarts.Full() {
+		if oldest, ok := c.restarts.Oldest(); ok && now.Sub(oldest) < l.cfg.Intensity.Window {
+			return true
+		}
+	}
+	c.restarts.Push(now)
+	return false
+}
+
+// beginRestart starts a (possibly group) restart triggered by child c failing
+// with err. For OneForOne the affected set is just c; for OneForAll it is all
+// restartable children; for RestForOne it is c and every child declared after
+// it. Affected siblings that are running are cancelled with a SiblingFailure
+// cause and, once the whole set has quiesced, the set is respawned in
+// declaration order after backoff.
+func (l *loop) beginRestart(c *child, err error) {
+	affected := l.affectedIDs(c)
+	for _, id := range affected {
+		l.children[id].restartPending = true
+	}
+
+	// The triggering child has already exited.
+	c.state = stQuiesced
+
+	now := time.Now()
+	for _, id := range affected {
+		a := l.children[id]
+		if a.id == c.id {
+			continue
+		}
+		switch a.state {
+		case stRunning:
+			a.cancel(&SiblingFailure{Sibling: c.spec.Name, Err: err})
+			a.state = stStopping
+			a.deadline = now.Add(l.graceFor(a))
+		case stBackoff:
+			// Not running; ready to respawn with the group.
+			a.state = stQuiesced
+		}
+	}
+	l.maybeGroupRespawn()
+}
+
+// affectedIDs returns the ordered ids of children a restart of c affects, per
+// the supervisor strategy. Only restartable children are included: Temporary
+// and already-terminal children are left untouched.
+func (l *loop) affectedIDs(c *child) []childID {
+	restartable := func(x *child) bool {
+		return x.spec.Restart != Temporary && x.state != stDone && x.state != stAbandoned
+	}
+	switch l.cfg.Strategy {
+	case OneForAll:
+		ids := make([]childID, 0, len(l.order))
+		for _, id := range l.order {
+			if restartable(l.children[id]) {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	case RestForOne:
+		ids := make([]childID, 0, len(l.order))
+		after := false
+		for _, id := range l.order {
+			if id == c.id {
+				after = true
+			}
+			if after && restartable(l.children[id]) {
+				ids = append(ids, id)
+			}
+		}
+		return ids
+	default: // OneForOne
+		return []childID{c.id}
+	}
+}
+
+// maybeGroupRespawn respawns the pending affected set once every one of its
+// members has quiesced (none still running or stopping), in declaration order
+// after per-child backoff.
+func (l *loop) maybeGroupRespawn() {
+	for _, id := range l.order {
+		c := l.children[id]
+		if c.restartPending && (c.state == stRunning || c.state == stStopping) {
+			return // still quiescing
+		}
+	}
+	now := time.Now()
+	for _, id := range l.order {
+		c := l.children[id]
+		if !c.restartPending {
+			continue
+		}
+		c.restartPending = false
+		c.backoff = l.backoffFor(c).next(c.backoff)
+		c.deadline = now.Add(c.backoff)
+		c.state = stBackoff
+		l.emit(Event{Kind: EventRestarting, Child: c.spec.Name, Extra: c.backoff})
+	}
+}
+
+// handleCommand processes a mailbox command in the loop.
+func (l *loop) handleCommand(c command) {
+	switch cmd := c.(type) {
+	case addCommand:
+		if l.shutting {
+			cmd.reply <- ErrShutdown
+			return
+		}
+		l.spawn(l.createChild(cmd.spec))
+		l.active++
+		l.sup.persist(cmd.spec)
+		cmd.reply <- nil
+	case stopCommand:
+		ch := l.findActive(cmd.name)
+		if ch == nil {
+			cmd.reply <- fmt.Errorf("supervise: no active child named %q", cmd.name)
+			return
+		}
+		l.stopChild(ch)
+		cmd.reply <- nil
+	case snapshotCommand:
+		cmd.reply <- l.tree(true)
+	}
+}
+
+// findActive returns the first active child with the given name, or nil.
+func (l *loop) findActive(name string) *child {
+	for _, id := range l.order {
+		c := l.children[id]
+		if c.spec.Name == name && c.active() {
+			return c
+		}
+	}
+	return nil
+}
+
+// stopChild cancels a child and marks it terminal (no restart).
+func (l *loop) stopChild(c *child) {
+	c.stopRequested = true
+	switch c.state {
+	case stRunning:
+		c.cancel(ErrStopped)
+		c.state = stStopping
+		c.deadline = time.Now().Add(l.graceFor(c))
+	case stBackoff, stQuiesced:
+		c.state = stDone
+		l.active--
+	}
+}
+
+// handleTimer respawns due backoff children and abandons children whose grace
+// has elapsed.
+func (l *loop) handleTimer() {
+	now := time.Now()
+	for _, id := range l.order {
+		c := l.children[id]
+		if c.deadline.After(now) {
+			continue
+		}
+		switch c.state {
+		case stBackoff:
+			l.spawn(c)
+		case stStopping:
+			l.abandon(c)
+		}
+	}
+}
+
+// abandon gives up waiting for a child that ignored cancellation for its whole
+// grace period.
+func (l *loop) abandon(c *child) {
+	grace := l.graceFor(c)
+	l.emit(Event{
+		Kind: EventAbandoned, Child: c.spec.Name, Extra: grace,
+		Err: &AbandonedError{Child: c.spec.Name, Elapsed: grace},
+	})
+	if c.restartPending {
+		// Uncooperative during a group restart: respawn a fresh incarnation and
+		// stop waiting on the rogue one, whose exit is then stale.
+		c.gen++
+		c.state = stQuiesced
+		l.maybeGroupRespawn()
+		return
+	}
+	c.state = stAbandoned
+	l.active--
+	if c.spec.Critical && l.failure == nil {
+		l.failure = &AbandonedError{Child: c.spec.Name, Elapsed: grace}
+		l.cancel(l.failure)
+	}
+}
+
+// beginShutdown cancels all still-active children and moves them toward
+// terminal states. It is idempotent.
+func (l *loop) beginShutdown() {
+	if l.shutting {
+		return
+	}
+	l.shutting = true
+	l.cancel(ErrShutdown)
+	now := time.Now()
+	for _, id := range l.order {
+		c := l.children[id]
+		c.restartPending = false // no group restarts survive shutdown
+		switch c.state {
+		case stRunning:
+			c.cancel(ErrShutdown)
+			c.state = stStopping
+			c.deadline = now.Add(l.graceFor(c))
+		case stBackoff, stQuiesced:
+			// No goroutine running; the pending (re)spawn is cancelled.
+			c.state = stDone
+			l.active--
+		}
+	}
+}
+
+// rearm resets the single owned timer to the earliest pending deadline
+// (respawn or grace) across all children, or stops it if none is pending.
+func (l *loop) rearm() {
+	var earliest time.Time
+	found := false
+	for _, id := range l.order {
+		c := l.children[id]
+		if c.state != stBackoff && c.state != stStopping {
+			continue
+		}
+		if !found || c.deadline.Before(earliest) {
+			earliest = c.deadline
+			found = true
+		}
+	}
+	if !found {
+		l.timer.Stop()
+		return
+	}
+	l.timer.Reset(max(time.Until(earliest), 0))
+}
+
+func (l *loop) backoffFor(c *child) Backoff {
+	if c.spec.Backoff != (Backoff{}) {
+		return c.spec.Backoff
+	}
+	return l.cfg.DefaultBackoff
+}
+
+func (l *loop) graceFor(c *child) time.Duration {
+	if c.spec.Shutdown > 0 {
+		return c.spec.Shutdown
+	}
+	return l.cfg.DefaultShutdown
+}

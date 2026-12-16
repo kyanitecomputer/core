@@ -55,6 +55,15 @@ const (
 	Component Key = "component"
 )
 
+// Supervision keys. SupervisePath is both the pprof label supervise puts on every
+// goroutine it starts and the attribute under which logs and spans name the
+// owning child, so a crash traceback and a log record carry the same path.
+const (
+	// SupervisePath is the slash-separated supervisor path of a child, for
+	// example "cairn/net/dhcp".
+	SupervisePath Key = "supervise.path"
+)
+
 // State-machine keys (project-local fsm.* namespace) for transition span events
 // and structured logs. All values are low-cardinality by construction: states
 // and triggers are enums with generated names, and kind is a fixed small set.

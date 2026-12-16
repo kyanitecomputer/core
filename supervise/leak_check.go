@@ -7,30 +7,25 @@ package supervise
 import (
 	"bytes"
 	"runtime/pprof"
-	"strings"
 	"testing"
+
+	"src.kyanite.computer/core/telemetry/keys"
 )
 
-// AssertNoLeaks fails the test if the goroutineleak profile (GA in Go 1.27)
-// reports any goroutine still labelled as a supervise child — i.e. a leaked
-// guard. It is a no-op skip where the profile is unavailable. Because every
-// guard goroutine carries pprof labels (see guard.go), the profile output
-// self-attributes to the exact tree path and child.
+// AssertNoLeaks fails the test if the goroutineleak profile reports a
+// goroutine that still carries the supervise path label, that is a guard that
+// can never finish. The profile prints goroutine labels, so a report names the
+// owning child. It does not see goroutines that are blocked but still
+// reachable, such as a child stuck on a channel a running goroutine holds.
 //
-// It is excluded from tamago builds (it imports testing); on device the
-// equivalent signal is the /debug/pprof/goroutineleak endpoint.
+// It is excluded from tamago builds because it imports testing.
 func AssertNoLeaks(t *testing.T) {
 	t.Helper()
-	p := pprof.Lookup("goroutineleak")
-	if p == nil {
-		t.Skip("goroutineleak profile unavailable (needs Go 1.27+)")
-		return
-	}
 	var buf bytes.Buffer
-	if err := p.WriteTo(&buf, 1); err != nil {
+	if err := pprof.Lookup("goroutineleak").WriteTo(&buf, 1); err != nil {
 		t.Fatalf("write goroutineleak profile: %v", err)
 	}
-	if strings.Contains(buf.String(), labelChild) {
-		t.Fatalf("supervise: leaked goroutine(s):\n%s", buf.String())
+	if bytes.Contains(buf.Bytes(), []byte(keys.SupervisePath)) {
+		t.Fatalf("supervise: leaked goroutine(s):\n%s", &buf)
 	}
 }

@@ -4,77 +4,62 @@ package supervise
 
 import (
 	"context"
+	"log/slog"
 	"runtime/debug"
 	"runtime/pprof"
+	"sync/atomic"
+
+	"src.kyanite.computer/core/telemetry/keys"
 )
 
-// exitMsg is sent from a guard's deferred epilogue to the supervisor loop when
-// a child returns, panics, or exits via Goexit. It carries the incarnation so
-// the loop can drop stale messages from a previous incarnation.
+// shared is the state of one supervision tree: the root and every supervisor
+// added below it use the same counters and event stream.
+type shared struct {
+	owner    *Supervisor // the root, which closes events when its Run returns
+	logger   *slog.Logger
+	events   chan Event
+	live     atomic.Int64
+	restarts atomic.Uint64
+	dropped  atomic.Uint64
+}
+
+// exitMsg is sent by a guard to the supervisor loop when a child returns,
+// panics or exits via Goexit. The generation lets the loop drop messages from
+// an incarnation it no longer tracks.
 type exitMsg struct {
-	id          childID
-	incarnation uint64
-	err         error
+	id  childID
+	gen uint64
+	err error
 }
 
-// spawn starts a child's guard goroutine. It is the single goroutine-creation
-// site in the package (grep-enforceable): every supervised goroutine is born
-// here, carries pprof labels for leak attribution, and reports exactly one exit
-// through the mailbox.
+// guard runs start on a new goroutine labelled with path and reports how it
+// ended, exactly once, through report. It is the single go statement in the
+// package, so every goroutine supervise owns is contained and counted here.
 //
-// The guard converts all four abnormal-exit shapes into a typed error routed
-// through one path:
-//   - a normal error return,
-//   - a panic (→ *PanicError with the stack at the recover point),
-//   - runtime.Goexit (→ *GoexitError, detected via the completed flag),
-//   - an optional memory fault (→ panic, if Spec.PanicOnFault is set).
-func (s *Supervisor) spawn(c *child) {
-	ctx, cancel := context.WithCancelCause(s.ctx)
-	c.cancel = cancel
-	c.incarnation++
-	c.state = stRunning
-	inc := c.incarnation
-	id := c.id
-	name := c.spec.Name
-	start := c.spec.Start
-	panicOnFault := c.spec.PanicOnFault
-
-	s.emit(Event{Kind: EventStarted, Tree: s.path, Child: name, At: s.now()})
-
-	go func() {
-		pprof.Do(ctx, pprof.Labels(
-			labelTree, s.path,
-			labelChild, name,
-		), func(ctx context.Context) {
-			var err error
-			completed := false
-			defer func() {
-				if r := recover(); r != nil {
-					err = &PanicError{Child: name, Value: r, Stack: debug.Stack()}
-				} else if !completed {
-					// recover() == nil yet Start never returned: runtime.Goexit
-					// is unwinding. Defers still run; report before the
-					// goroutine dies.
-					err = &GoexitError{Child: name, Stack: debug.Stack()}
-				}
-				select {
-				case s.exitCh <- exitMsg{id: id, incarnation: inc, err: err}:
-				case <-s.done:
-				}
-			}()
-			if panicOnFault {
-				old := debug.SetPanicOnFault(true)
-				defer debug.SetPanicOnFault(old)
+// A panic becomes a *PanicError and runtime.Goexit a *GoexitError. Memory
+// faults become panics when panicOnFault is set. The live count is released
+// before report runs, so it stays balanced after the supervisor is gone.
+func (sh *shared) guard(ctx context.Context, name, path string, panicOnFault bool,
+	start func(context.Context) error, report func(error)) {
+	sh.live.Add(1)
+	go pprof.Do(ctx, pprof.Labels(keys.SupervisePath, path), func(ctx context.Context) {
+		var err error
+		completed := false
+		defer func() {
+			if r := recover(); r != nil {
+				err = &PanicError{Child: name, Value: r, Stack: debug.Stack()}
+			} else if !completed {
+				// start never returned and nothing panicked: Goexit is
+				// unwinding the stack.
+				err = &GoexitError{Child: name, Stack: debug.Stack()}
 			}
-			err = start(ctx)
-			completed = true
-		})
-	}()
+			sh.live.Add(-1)
+			report(err)
+		}()
+		if panicOnFault {
+			defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
+		}
+		err = start(ctx)
+		completed = true
+	})
 }
-
-// pprof label keys applied to every supervised goroutine, so a goroutine or
-// goroutineleak profile attributes any leak to an exact tree path and child.
-const (
-	labelTree  = "supervise.tree"
-	labelChild = "supervise.child"
-)

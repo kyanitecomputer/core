@@ -1,6 +1,6 @@
 # Goroutine starts outside supervise that gostmt accepts (see cmd/gostmt).
 # Everything but the guard is debt for the supervise rework.
-supervise/guard.go  (*Supervisor).spawn          # the guard
+supervise/guard.go  (*shared).guard              # the guard
 natscore/server.go  Start
 sshd/sshd.go        (*Server).ListenAndServe
 sshd/sshd.go        (*Server).handleConn

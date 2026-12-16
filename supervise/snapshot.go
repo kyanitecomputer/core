@@ -3,6 +3,8 @@
 
 package supervise
 
+import "context"
+
 // State is the lifecycle state of a supervised child as reported by
 // [Supervisor.Snapshot].
 type State uint8
@@ -120,40 +122,29 @@ func (s *Supervisor) Snapshot() Tree {
 
 func (s *Supervisor) snapshot() Tree {
 	s.mu.Lock()
-	if !s.started {
-		t := s.treeLocked()
-		s.mu.Unlock()
-		return t
+	l := s.cur
+	if l == nil {
+		defer s.mu.Unlock()
+		if s.ran {
+			return s.final
+		}
+		return s.idleTree()
 	}
 	s.mu.Unlock()
 
-	final := func() Tree {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.final
-	}
-	select {
-	case <-s.runStarted:
-	case <-s.done:
-		return final()
-	}
 	reply := make(chan Tree, 1)
-	select {
-	case s.cmdCh <- snapshotCommand{reply: reply}:
-	case <-s.done:
-		return final()
-	}
-	select {
-	case t := <-reply:
+	if t, err := send(context.Background(), l, snapshotCommand{reply: reply}, reply); err == nil {
 		return t
-	case <-s.done:
-		return final()
 	}
+	// The loop ended while we asked; end published the final tree first.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.final
 }
 
-// treeLocked describes the registered specs of a supervisor that has not
-// started. The caller holds s.mu.
-func (s *Supervisor) treeLocked() Tree {
+// idleTree describes the registered specs of a supervisor that has not run.
+// The caller holds s.mu.
+func (s *Supervisor) idleTree() Tree {
 	t := Tree{Name: s.name, Strategy: s.cfg.Strategy, Children: make([]ChildInfo, len(s.specs))}
 	for i, sp := range s.specs {
 		t.Children[i] = ChildInfo{Name: sp.Name, Restart: sp.Restart, Critical: sp.Critical, sub: sp.sub}
@@ -161,17 +152,17 @@ func (s *Supervisor) treeLocked() Tree {
 	return t
 }
 
-// loopTree describes the live children. Called only from the run loop.
-func (s *Supervisor) loopTree(running bool) Tree {
-	t := Tree{Name: s.name, Strategy: s.cfg.Strategy, Running: running, Children: make([]ChildInfo, 0, len(s.order))}
-	for _, id := range s.order {
-		c := s.children[id]
+// tree describes the live children. Called only from the loop.
+func (l *loop) tree(running bool) Tree {
+	t := Tree{Name: l.sup.name, Strategy: l.cfg.Strategy, Running: running, Children: make([]ChildInfo, 0, len(l.order))}
+	for _, id := range l.order {
+		c := l.children[id]
 		t.Children = append(t.Children, ChildInfo{
 			Name:     c.spec.Name,
 			State:    stateOf(c.state),
 			Restart:  c.spec.Restart,
 			Critical: c.spec.Critical,
-			Starts:   c.incarnation,
+			Starts:   c.starts,
 			sub:      c.spec.sub,
 		})
 	}
