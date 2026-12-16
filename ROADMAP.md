@@ -12,7 +12,7 @@ per-domain design notes live alongside the code:
 
 | Package | State |
 |---|---|
-| `supervise` | Slices 1, 2, 4 done. Slice 3 (futures/combinators) deferred. |
+| `supervise` | Config, Hold/HoldLimit abandonment, guard-owned live count, bounded event channel, `Spawn[T]` done. Combinators, the dropped-future tripwire and watchdog gating pending. |
 | `fsm` | Slices 1–5 done (flat, hierarchy, defer+timeouts, snapshot+export, observer+bridges). Feature-complete. |
 | `telemetry` (+`/keys`) | Attribute vocabulary + slog↔trace correlation (P2) done. Tracing SDK (P4) pending. |
 | `bus` | `Conn` (auth-aware), `micro` `Service`, Scree-aware JetStream `Streams` done. |
@@ -30,8 +30,10 @@ Core packages test green and build on TamaGo arm64 + riscv64.
   triggers (flags, not hard errors — terminal states are legitimate).
 
 ### supervise
-- Slice 3 (deferred): futures + combinators + `runtime.AddCleanup` tripwire.
-  Build only when a consumer needs it.
+- `All`, `Race`, `Replicate` and the `runtime.AddCleanup` tripwire for dropped
+  futures. Build only when a consumer needs them.
+- A root loop tick, so a watchdog feeder can tell a stalled loop from a live
+  one, and the crash record (layer 3 in `supervise-architecture.md` §9).
 
 ### telemetry
 - P4: gated tracing SDK (ParentBased head sampler, non-blocking BSP, exporter)

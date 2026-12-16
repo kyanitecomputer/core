@@ -25,7 +25,7 @@ go get src.kyanite.computer/core
 
 | Package | Purpose |
 | ------- | ------- |
-| `supervise` | Actor-model supervision tree (OneForOne/OneForAll/RestForOne, live add/stop) |
+| `supervise` | Actor-model supervision tree (OneForOne/OneForAll/RestForOne, live add/stop, hold or replace for children that ignore cancellation) |
 | `service` | Supervised-service contract |
 | `operator` | Assembles the device microkernel on top of `supervise` |
 | `bus` | Auth-aware managed NATS connection, micro-service helpers, JetStream streams |
