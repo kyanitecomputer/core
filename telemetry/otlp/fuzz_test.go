@@ -34,8 +34,8 @@ func (g *gen) u64() uint64 {
 	return v
 }
 
-// n returns a count from 0 to max-1.
-func (g *gen) n(max int) int { return int(g.u8()) % max }
+// n returns a count from 0 to limit-1.
+func (g *gen) n(limit int) int { return int(g.u8()) % limit }
 
 // str returns a string of arbitrary bytes, so invalid UTF-8 is common. One
 // in sixteen is long enough to move a length prefix over a varint boundary.
