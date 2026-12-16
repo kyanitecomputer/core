@@ -284,7 +284,7 @@ func (s *Server) refuse(req bus.Request, err *connect.Error) {
 // fail answers a queued call with err without running it.
 func (s *Server) fail(c *call, err *connect.Error) {
 	h, body := errorMessage(err)
-	s.publish(c.req.Reply(), h, body)
+	_ = s.publish(c.req.Reply(), h, body)
 }
 
 // publish sends a reply. A failure to send, a closed connection, has nobody to
