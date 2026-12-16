@@ -34,10 +34,22 @@
 // leaf. [Instance.IsIn] is substate-aware: it reports true for the current leaf
 // and every ancestor.
 //
-// This slice provides flat and hierarchical machines: external / internal /
-// reentry / ignore transitions, guards, entry/exit/trigger-specific-entry
-// actions, initial transitions, and the run-to-completion queue. Deferral,
-// state timeouts, snapshots, and diagram export follow in later slices.
+// # Payload
+//
+// A machine has one event payload type E, shared by every trigger. A machine
+// that needs different payloads per trigger uses a tagged struct for E.
+//
+// # Time
+//
+// The package has no clock abstraction. A state timeout records its deadline
+// from [time.Now] on entry and [Instance.Tick] takes the current time from the
+// owner, so tests run machines under testing/synctest.
+//
+// # Function values
+//
+// Guards and actions are never compared, deduplicated or hashed: the compiler
+// may merge identical closures. Guard order is declaration order, and the
+// topology version in a [Snapshot] covers the table, not the functions.
 package fsm
 
 import (
@@ -46,18 +58,6 @@ import (
 	"sync/atomic"
 	"time"
 )
-
-// Clock is the time source used for state timeouts. It is deliberately distinct
-// from any clock in supervise: the two packages compose but do not depend on
-// each other. The default is real wall-clock time; tests inject a fake clock
-// (for example via testing/synctest) through [WithClock].
-type Clock interface {
-	Now() time.Time
-}
-
-type realClock struct{}
-
-func (realClock) Now() time.Time { return time.Now() }
 
 // Kind classifies a transition for the Transition value passed to actions.
 type Kind uint8
@@ -189,7 +189,6 @@ type Config[S ~uint8, T ~uint8, E any] struct {
 	// Deferral: deferMask is a per-state bitset (deferWords uint64 words each)
 	// of triggers deferred in that state or an ancestor. hasDefer is false when
 	// no state defers anything, so instances skip allocating a deferred ring.
-	clock      Clock
 	deferCap   int
 	hasDefer   bool
 	deferMask  []uint64
@@ -522,15 +521,15 @@ func (i *Instance[S, T, E]) observe(ctx context.Context, tr Transition[S, T], ev
 }
 
 // armTimeout (re)arms the state timeout for the current leaf. It reads the
-// clock only when the leaf actually declares a timeout, so timeout-free
-// machines never touch the clock.
+// time only when the leaf actually declares a timeout, so timeout-free machines
+// never call time.Now.
 func (i *Instance[S, T, E]) armTimeout() {
 	d := i.cfg.timeoutDur[i.state]
 	if d <= 0 {
 		i.hasDeadline = false
 		return
 	}
-	i.deadline = i.cfg.clock.Now().Add(d)
+	i.deadline = time.Now().Add(d)
 	i.timeoutTrig = i.cfg.timeoutTrig[i.state]
 	i.hasDeadline = true
 }

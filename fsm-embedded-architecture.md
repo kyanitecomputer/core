@@ -80,7 +80,7 @@ formatting legitimate.)
 5. **Bounded-by-construction.** Internal run-to-completion queue and deferral buffer are
    fixed-capacity rings (reuse `internal/ring` from `supervise`); overflow is a typed error plus
    a counter, never a block, never a grow.
-6. **stdlib only**; TamaGo-clean (`context`, `errors`, `time` via injectable clock, `log/slog`
+6. **stdlib only**; TamaGo-clean (`context`, `errors`, `time` with no clock interface, `log/slog`
    optional bridge, `iter` for introspection).
 7. **Telemetry per the embedded-OTel rules:** a transition is a **span event, not a span**; the
    FSM never creates spans; hooks are `IsRecording()`-guarded by the caller; drop/reject/timeout
@@ -205,6 +205,8 @@ func (m *Machine[S, T, E]) Restore(s Snapshot[S]) error // ErrSnapshotVersion, E
   restoration failure is explicit and the owner picks a migration state.
 - Composes with `supervise` restarts: a `Transient` child restores its snapshot in its own
   startup, giving crash-restart-resume without the FSM library knowing about supervisors at all.
+  This is only safe for a child that is held when abandoned (`OnAbandon: Hold`); with `Replace`
+  two incarnations can own one snapshot store.
 
 ---
 
@@ -214,13 +216,13 @@ The library must not spawn goroutines or own timers (supervisor accounting would
 them, and TamaGo timer discipline belongs to the runtime owner). Instead:
 
 - `Timeout(d, trigger)` records a deadline on state entry (any timescale; deadline is
-  `entryTime + d` using an injected clock).
+  `entryTime + d`, where `entryTime` is `time.Now()` at state entry).
 - `m.NextDeadline() (time.Time, bool)` tells the owner when to wake.
 - `m.Tick(now)` fires the timeout trigger internally (Kind `Timeout`) if expired.
 
 The owning `supervise` child integrates this into its existing single `time.Timer` + select
-loop — same one-owned-timer pattern as the supervisor's min-heap, and `synctest`-testable for
-free via the shared injectable clock.
+loop — same one-owned-timer pattern as the supervisor, and `synctest`-testable for free because
+`synctest` virtualises both `time.Now` and the owner's timer. There is no clock interface.
 
 ---
 
@@ -302,9 +304,16 @@ Vein control plane alike.
 
 1. Should `E` support a build-time per-trigger payload discriminant check (tag field asserted in
    `Fire`), or stay fully caller-disciplined? Leaning: optional `Validate func(T, E) error` hook.
+   Decided: one payload type `E` per machine. Go 1.27 generic methods would allow a payload type
+   per trigger, but the run-to-completion queue and the deferral ring need one element type, so
+   mixed payloads would be boxed there. Machines with mixed payloads use a tagged struct.
 2. Deferral re-offer semantics on hierarchical transitions that don't change the leaf state —
    follow gen_statem (re-offer only on actual state change) or on every handled event?
 3. Whether `Instance` should expose an epoch/incarnation counter for the same stale-message
    defense used in `supervise`, or leave that to the owning child (leaning: owner's concern).
-4. Shared `clock` package between `supervise` and `fsm`, or duplicated 40-line interface to keep
-   the modules independent (leaning: duplicate; module coupling is worse than 40 lines).
+4. Shared `clock` package between `supervise` and `fsm`. Decided: no clock interface in either
+   package. `fsm` reads `time.Now` at state entry and takes `now` in `Tick`; `synctest` virtualises
+   both.
+5. Function values. Go 1.27 may merge identical closures, so `Build` and the snapshot version
+   never compare, deduplicate or hash guards or actions. Guard order is declaration order and the
+   version covers the table contents only.

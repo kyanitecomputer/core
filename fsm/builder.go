@@ -21,7 +21,6 @@ type settings struct {
 	queueCap   int
 	deferCap   int
 	guardNames bool
-	clock      Clock
 }
 
 // Option configures a [Builder] (and the [Config] it produces).
@@ -38,10 +37,6 @@ func WithDeferCapacity(n int) Option { return func(s *settings) { s.deferCap = n
 // WithGuardNames enables collection of failing guard names into
 // [GuardsRejectedError]. Off by default to avoid the allocation.
 func WithGuardNames() Option { return func(s *settings) { s.guardNames = true } }
-
-// WithClock sets the time source for state timeouts. The default is real
-// wall-clock time; tests inject a fake clock for deterministic timeout edges.
-func WithClock(c Clock) Option { return func(s *settings) { s.clock = c } }
 
 // stateBuild accumulates one state's configuration during building.
 type stateBuild[S ~uint8, T ~uint8, E any] struct {
@@ -80,7 +75,7 @@ func (b *Builder[S, T, E]) Observe(o Observer[S, T, E]) *Builder[S, T, E] {
 
 // New returns a Builder for a machine whose initial state is initial.
 func New[S ~uint8, T ~uint8, E any](initial S, opts ...Option) *Builder[S, T, E] {
-	set := settings{queueCap: DefaultQueueCapacity, deferCap: DefaultDeferCapacity, clock: realClock{}}
+	set := settings{queueCap: DefaultQueueCapacity, deferCap: DefaultDeferCapacity}
 	for _, o := range opts {
 		o(&set)
 	}
@@ -89,9 +84,6 @@ func New[S ~uint8, T ~uint8, E any](initial S, opts ...Option) *Builder[S, T, E]
 	}
 	if set.deferCap < 1 {
 		set.deferCap = 1
-	}
-	if set.clock == nil {
-		set.clock = realClock{}
 	}
 	return &Builder[S, T, E]{
 		initial: initial,
@@ -178,7 +170,7 @@ func (c *StateCfg[S, T, E]) Defer(ts ...T) *StateCfg[S, T, E] {
 }
 
 // Timeout arms a state timeout: entering this state records a deadline d in the
-// future (per the injected clock); when the owner calls Tick at or after the
+// future (from time.Now); when the owner calls Tick at or after the
 // deadline, trigger t is fired with Kind Timeout. A state has at most one
 // timeout; a later call replaces an earlier one. The timeout only fires while
 // the state is the resting leaf, so declaring it on a composite state is a
@@ -353,7 +345,6 @@ func (b *Builder[S, T, E]) Build() (*Config[S, T, E], error) {
 		ancestors:     h.ancestors,
 		wordsPerState: h.wordsPerState,
 		maxDepth:      h.maxDepth,
-		clock:         b.set.clock,
 		deferCap:      b.set.deferCap,
 		hasDefer:      hasDefer,
 		deferMask:     deferMask,

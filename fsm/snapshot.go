@@ -77,9 +77,9 @@ func (i *Instance[S, T, E]) Restore(s Snapshot[S]) error {
 
 // computeVersion hashes the compiled topology into a stable 32-bit value. It
 // covers structure only (states, triggers, transition kinds/targets/guard
-// counts, hierarchy, deferrals, timeouts); guard and action function identities
-// cannot be hashed, but a topology change — the case that makes a restore
-// unsafe — always changes the result.
+// counts, hierarchy, deferrals, timeouts). Function values are never hashed
+// because the compiler may merge identical closures, but a topology change —
+// the case that makes a restore unsafe — always changes the result.
 func (c *Config[S, T, E]) computeVersion() uint32 {
 	h := fnv.New32a()
 	var buf [8]byte
