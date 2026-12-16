@@ -41,6 +41,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"src.kyanite.computer/core/internal/gosrc"
 )
 
 func main() {
@@ -119,7 +121,7 @@ func ParseAllowlist(r io.Reader) ([]Entry, error) {
 // in file order: goroutine starts without an allowlist entry, then stale
 // entries.
 func Run(fsys fs.FS, cfg Config) ([]string, error) {
-	files, err := goFiles(fsys, cfg)
+	files, err := gosrc.Files(fsys, cfg.Dirs, cfg.Tests)
 	if err != nil {
 		return nil, err
 	}
@@ -151,69 +153,4 @@ func Run(fsys fs.FS, cfg Config) ([]string, error) {
 		}
 	}
 	return findings, nil
-}
-
-// goFiles lists the Go files cfg selects, sorted.
-func goFiles(fsys fs.FS, cfg Config) ([]string, error) {
-	dirs := cfg.Dirs
-	if len(dirs) == 0 {
-		dirs = []string{"./..."}
-	}
-	seen := make(map[string]bool)
-	var files []string
-	add := func(name string) {
-		if !strings.HasSuffix(name, ".go") || (!cfg.Tests && strings.HasSuffix(name, "_test.go")) || seen[name] {
-			return
-		}
-		seen[name] = true
-		files = append(files, name)
-	}
-	for _, d := range dirs {
-		root, recursive := strings.CutSuffix(filepath.ToSlash(d), "/...")
-		if root == "..." {
-			root, recursive = ".", true
-		}
-		root = filepath.ToSlash(filepath.Clean(root))
-		if !recursive {
-			entries, err := fs.ReadDir(fsys, root)
-			if err != nil {
-				return nil, err
-			}
-			for _, e := range entries {
-				if !e.IsDir() {
-					add(pathJoin(root, e.Name()))
-				}
-			}
-			continue
-		}
-		err := fs.WalkDir(fsys, root, func(name string, e fs.DirEntry, err error) error {
-			if err != nil {
-				return err
-			}
-			if e.IsDir() {
-				if name != root && skipDir(e.Name()) {
-					return fs.SkipDir
-				}
-				return nil
-			}
-			add(name)
-			return nil
-		})
-		if err != nil {
-			return nil, err
-		}
-	}
-	slices.Sort(files)
-	return files, nil
-}
-
-func skipDir(name string) bool {
-	return name == "testdata" || name == "vendor" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_")
-}
-
-func pathJoin(dir, name string) string {
-	if dir == "." {
-		return name
-	}
-	return dir + "/" + name
 }
