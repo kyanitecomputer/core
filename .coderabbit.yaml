@@ -1,0 +1,20 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# Advisory only. CI enforces the mechanical comment rules (golangci-lint,
+# cmd/commentcheck); CodeRabbit looks for what a tool cannot: comments that no
+# longer match the code. An organization-wide version needs a repository named
+# coderabbit; until there is one, other repositories can copy this file.
+inheritance: true
+
+reviews:
+  path_instructions:
+    - path: "**/*.go"
+      instructions: |
+        Comments follow https://github.com/kyanitecomputer/.github/blob/main/CONTRIBUTING.md#comments.
+        For every comment on or near a changed line, check that it is still true after the change,
+        and flag one that no longer matches the code (a renamed parameter, a changed error, a
+        removed step, a different default). Flag inline comments that only restate the next
+        statement, that narrate steps ("first ... then ..."), that describe history ("now uses",
+        "added for") or plans, and commented-out code. A comment inside a function should explain
+        a reason, an invariant or a hardware quirk in at most three lines. Do not ask for more
+        comments on self-explanatory code, and do not comment on wording or grammar.
