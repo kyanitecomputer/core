@@ -11,12 +11,13 @@
 //
 // OpenRAM creates an in-memory NOR-backed store for bring-up and host tests
 // (contents are lost on reboot). On real hardware, build a blkdev.BlockDevice
-// over a QSPI driver.NORFlash (blkdev.NewNOR) and call Open — the KV API is
-// identical.
+// over a QSPI driver.NORFlash (blkdev.NewNOR), format it with scree.Format
+// when it holds no volume, and call Open — the KV API is identical.
 package cfgstore
 
 import (
 	"errors"
+	"fmt"
 
 	"src.kyanite.computer/core/ramnor"
 	"src.kyanite.computer/scree"
@@ -45,20 +46,15 @@ type Store struct {
 	ns scree.NamespaceID
 }
 
-// Open mounts an existing Scree volume on dev (formatting it first if it is not
-// yet formatted) and binds the config namespace. journalBlocks is used only
-// when formatting; pass 0 for the Scree default.
-func Open(dev blkdev.BlockDevice, journalBlocks int) (*Store, error) {
+// Open mounts the Scree volume on dev and binds the config namespace. It never
+// formats dev: a device without a volume gives an error that satisfies
+// errors.Is(err, scree.ErrNotFormatted), and the caller decides whether to
+// call scree.Format. Any other error leaves the device as it is, so that its
+// content can still be recovered.
+func Open(dev blkdev.BlockDevice) (*Store, error) {
 	st, err := scree.Mount(dev, scree.MountOptions{})
 	if err != nil {
-		// Unformatted or unsupported: format, then mount.
-		if ferr := scree.Format(dev, scree.FormatOptions{JournalBlocks: journalBlocks}); ferr != nil {
-			return nil, ferr
-		}
-		st, err = scree.Mount(dev, scree.MountOptions{})
-		if err != nil {
-			return nil, err
-		}
+		return nil, fmt.Errorf("cfgstore: mount: %w", err)
 	}
 	// CreateNamespace is idempotent: it returns the existing ID if present.
 	ns, err := st.CreateNamespace(configNamespace)
@@ -68,8 +64,9 @@ func Open(dev blkdev.BlockDevice, journalBlocks int) (*Store, error) {
 	return &Store{s: st, ns: ns}, nil
 }
 
-// OpenRAM creates an in-memory NOR-backed config store of the given total size.
-// Intended for bring-up and host tests; contents do not persist across reboots.
+// OpenRAM formats an in-memory NOR device of the given total size and opens a
+// config store on it. Intended for bring-up and host tests; contents do not
+// persist across reboots.
 func OpenRAM(size int64) (*Store, error) {
 	flash, err := ramnor.New(driver.Geometry{
 		TotalSize:      size,
@@ -85,8 +82,10 @@ func OpenRAM(size int64) (*Store, error) {
 		return nil, err
 	}
 	// Reserve the four super/master blocks; give the rest to the journal.
-	journalBlocks := dev.BlockCount() - 4
-	return Open(dev, journalBlocks)
+	if err := scree.Format(dev, scree.FormatOptions{JournalBlocks: dev.BlockCount() - 4}); err != nil {
+		return nil, err
+	}
+	return Open(dev)
 }
 
 // Get returns the value for key, or ErrNotFound if the key does not exist.
