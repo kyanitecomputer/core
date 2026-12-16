@@ -1,431 +1,203 @@
-# `supervise` — stdlib-only supervision trees for Go 1.26/1.27
+# `supervise` — supervision trees for Go 1.27
 
-Architecture specification. Zero third-party imports. Minimum toolchain `go 1.26`; optional
-`//go:build go1.27` files unlock generic-method sugar and default-on goroutine-leak profiling.
+Architecture of `src.kyanite.computer/core/supervise`. Standard library only; the module floor is
+`go 1.27`, the same as the TamaGo toolchain the firmware is built with.
 
----
-
-## 1. Design goals
-
-1. **Erlang-grade supervision** (restart policies, strategies, intensity, escalation) — from `oversight`.
-2. **Lexically-bound structured concurrency** (nothing outlives its scope; first-class futures) — from `scope`.
-3. **Ergonomic combinators** (run-N-copies, first-completion) — from `nursery`.
-4. **Panic containment as a total function**: every abnormal exit — `panic`, `runtime.Goexit`,
-   panic-in-defer, memory fault (opt-in) — is converted into a typed, stack-carrying error and
-   routed through one code path. A child can never take the process down.
-5. **Leak-hostile by construction**: every goroutine is accounted for from spawn to exit or to an
-   explicit, observable *abandoned* state. Verified in CI via the runtime `goroutineleak` profile
-   and `testing/synctest`.
-6. **stdlib only**: `context`, `sync`, `time`, `errors`, `log/slog`, `runtime`, `runtime/debug`,
-   `runtime/pprof`, `math/rand/v2`, `iter`. No `x/`, no `errgroup`.
-
-Non-goals: process-level supervision (exec), distribution, hot code reload, dynamic
-`simple_one_for_one`-style unbounded child churn beyond what `Pool` provides.
+`supervise` contains panics and `runtime.Goexit` in the goroutines it starts, restarts them by
+policy and accounts for every one of them. That is layers 1 and 2 of the fault domains in §9, and
+nothing more: a runtime fatal error, `os.Exit` or a panic in a goroutine it did not start still ends
+the process.
 
 ---
 
-## 2. Prior art — what is kept, what is rejected
+## 1. Model
 
-| Library | Keep | Reject |
-|---|---|---|
-| `kakkky/scope` | Lexical `Run(ctx, body)` binding; `Future[T]`; child scopes; `WithCancelOnSuccess` | Panic → flat error loses typed stack; no restarts; options not inherited |
-| `cirello-io/oversight` | `Permanent/Transient/Temporary`; `OneForOne/OneForAll/RestForOne`; intensity window; tree nesting | Mutex-heavy shared tree state; `time.Sleep` restart pacing; no abandonment protocol for non-cooperative children; `context` misuse for value plumbing |
-| `arunsworld/nursery` | `RunMultipleCopiesConcurrently`, `RunUntilFirstCompletion` shapes | `chan error` as the job interface (caller can forget to drain → leak); no panic recovery at all |
+- One loop goroutine per supervisor owns all supervisor state. It runs on the caller of `Run`.
+- A nested supervisor is a child whose `Start` is its own `Run` (`AddSupervisor`). A bug in a nested
+  loop is contained by the parent's guard; a bug in the root loop propagates to the caller of `Run`.
+  A nested supervisor can run again after its `Run` returned, which is how a parent restarts it.
+- One `go` statement in the package (`(*shared).guard`). Children, futures and the logger all start
+  there. `cmd/gostmt` rejects `go` statements and `time.AfterFunc`/`context.AfterFunc` anywhere else
+  in first-party code.
+- No user code runs on the loop. `Start` runs in the child's goroutine. Events leave through a
+  bounded channel with a non-blocking send, and `Config.Logger` is called from a guarded goroutine
+  of the root.
+- One `time.Timer` serves backoff, grace and hold deadlines. The loop sets it to the earliest
+  deadline over the children; there is no `time.After`.
+- A mutex guards only the hand-off between setup, live `Add` and the loop (`specs`, the current
+  loop, the final tree). The loop never blocks on it.
+- A tree shares one `shared` value: the live counter, the restart counter, the event channel and the
+  logger. `AddSupervisor` moves the child (and its subtrees) into the parent's tree and path.
 
-Common defect in all three: an uncooperative child (ignores `ctx.Done()`) blocks shutdown forever
-or is silently leaked. This design makes that case a first-class, observable state instead.
+A child is a bare `func(ctx context.Context) error`. It runs until it is done or `ctx` is cancelled
+and returns the reason. There are no error channels and no interface to implement.
 
----
+## 2. Configuration
 
-## 3. Package layout
-
-```
-supervise/
-├── supervise.go        // Supervisor, Spec, Run, tree wiring
-├── child.go            // child record, lifecycle FSM, spawn/guard
-├── guard.go            // panic/Goexit/fault containment
-├── policy.go           // Restart, Strategy, Intensity, Backoff
-├── future.go           // Future[T], typed handles
-├── combinators.go      // Race, Replicate, All (nursery/scope shapes)
-├── events.go           // Event stream, slog bridge
-├── errors.go           // PanicError, GoexitError, AbandonedError, IntensityError
-├── clock.go            // injectable clock (real + synctest-friendly)
-├── leak_check.go       // goroutineleak profile helpers for tests/CI
-├── sugar_go127.go      // //go:build go1.27 — generic methods, synctest.Sleep
-└── internal/ring/      // fixed-size ring buffer (restart timestamps, event backlog)
-```
-
-Single public package. `internal/ring` is the only sub-package; it is allocation-free after init
-(relevant for TamaGo targets — see §13).
-
----
-
-## 4. Core model
-
-### 4.1 Ownership: the supervisor is an actor
-
-All mutable state (child table, restart history, FSM states) is owned by exactly one goroutine —
-the supervisor loop. External API calls (`Add`, `Stop`, `Inspect`) and child exits are messages on
-a mailbox. There are **zero mutexes on the hot path** and no lock-ordering concerns across the
-tree; the race detector has nothing to find because there is nothing shared.
+A supervisor is configured with a plain struct, as the rest of core is, not with functional options:
 
 ```go
-type command interface{ isCommand() }        // addChild, stopChild, inspect, shutdown
-type exitMsg struct {                        // sent from the child's guard defer
-    id   childID
-    err  error                               // nil | app error | *PanicError | *GoexitError
-    late bool                                // true if child was already Abandoned
-}
+cfg := supervise.DefaultConfig()
+cfg.Strategy = supervise.OneForAll
+s, err := supervise.New("cairn", cfg) // New calls cfg.Normalize
 ```
 
-Mailbox rules (leak-critical):
-
-- `exitCh` is buffered to `len(children)` and resized on `Add` — a dying child **never blocks**
-  sending its exit. Guard sends use `select { case exitCh <- m: case <-supDone: }` so a child
-  outliving a dead supervisor discards instead of blocking (defense in depth; §6 makes a dead
-  supervisor with live children structurally impossible except through abandonment).
-- Command sends are synchronous request/response with a per-request reply channel of capacity 1,
-  and every reply select includes `<-supDone` so callers cannot hang on a stopping supervisor.
-
-### 4.2 Child FSM
-
-```
-            spawn                 exit(err)
-  Idle ───────────► Running ───────────────► Exited
-                      │                         │ policy says restart
-                      │ cancel(cause)           ▼
-                      ▼                    Backoff ──timer──► Running (respawn)
-                   Stopping
-                      │ grace elapsed, still running
-                      ▼
-                  Abandoned ──(late exitMsg)──► Reaped (logged, counted)
-```
-
-States live only inside the supervisor loop. `Abandoned` is the honest encoding of Go's inability
-to kill goroutines: the supervisor stops *waiting* but never stops *accounting* (§8).
-
-### 4.3 Child specification
+`Config` holds `Strategy`, `Intensity`, `DefaultShutdown`, `DefaultBackoff`, `EventBuffer`, `Logger`
+and `Seed`. `Normalize` fills zero fields and reports the first invalid value as an error wrapping
+`ErrInvalidConfig`. `Add` validates the `Spec` the same way (`ErrInvalidSpec`).
 
 ```go
 type Spec struct {
-    Name     string
-    Start    func(ctx context.Context) error
-    Restart  Restart        // Permanent | Transient | Temporary
-    Shutdown time.Duration  // grace between cancel and Abandoned; 0 = policy default
-    Backoff  Backoff        // per-child override; zero value = supervisor default
-    Critical bool           // if true, its abandonment escalates instead of merely logging
+	Name         string
+	Start        func(context.Context) error
+	Restart      Restart       // Permanent | Transient | Temporary
+	Shutdown     time.Duration // grace before Abandoned; 0 = Config.DefaultShutdown
+	Backoff      Backoff       // 0 = Config.DefaultBackoff
+	OnAbandon    AbandonPolicy // Hold (default) | Replace
+	HoldLimit    time.Duration // 0 = 4 × Shutdown
+	PanicOnFault bool
 }
 ```
 
-`Start` is the entire contract: run until done or until `ctx` is cancelled, return the reason.
-No error channels (nursery's mistake), no interfaces to implement.
+## 3. Guard
 
----
+`guard` runs `Start` on a new goroutine labelled `supervise.path=<tree>/<child>` and reports how it
+ended exactly once:
 
-## 5. Panic containment (`guard.go`)
+- a panic becomes `*PanicError` (stack taken at the recover point; `panic(nil)` arrives as a
+  `*runtime.PanicNilError` value; a panic in a deferred function replaces the original, and the
+  guard reports the last one). `PanicError.Unwrap` returns the value when it is an error;
+- `runtime.Goexit` is recognised by a `completed` flag that is still false and becomes
+  `*GoexitError`;
+- with `Spec.PanicOnFault`, `debug.SetPanicOnFault(true)` is in force for that goroutine, so a bad
+  `unsafe` or MMIO pointer becomes a panic. It is best effort: a fault inside the runtime stays
+  fatal. The setting is per goroutine, so it is a `Spec` field and not a supervisor option.
 
-Every child runs under one guard. It must convert **four** abnormal-exit shapes, not one:
+The live counter is incremented before the `go` statement and decremented in the guard before it
+reports, so it balances after the supervisor is gone. `Stats().Live` is therefore the number of
+goroutines `supervise` started that are still running, and after the root's `Run` returned it is
+the exact number of stragglers.
 
-```go
-func (s *Supervisor) spawn(c *child) {
-    ctx, cancel := context.WithCancelCause(s.ctx)
-    c.cancel = cancel
-    s.wg.Go(func() {                      // sync.WaitGroup.Go (1.25)
-        pprof.Do(ctx, pprof.Labels(
-            "supervise.tree", s.path,     // e.g. "root/net/redfish"
-            "supervise.child", c.spec.Name,
-        ), func(ctx context.Context) {
-            var err error
-            completed := false
-            defer func() {
-                if r := recover(); r != nil {
-                    err = &PanicError{Value: r, Stack: debug.Stack(), Child: c.spec.Name}
-                } else if !completed {
-                    // recover() == nil but fn never returned: runtime.Goexit is in
-                    // flight (t.FailNow in a child, or explicit Goexit). It cannot be
-                    // stopped — defers run, then the goroutine dies. Report before dying.
-                    err = &GoexitError{Child: c.spec.Name, Stack: debug.Stack()}
-                }
-                select {
-                case s.exitCh <- exitMsg{id: c.id, err: err}:
-                case <-s.done:
-                }
-            }()
-            if s.opts.PanicOnFault {      // opt-in: MMIO / unsafe-heavy children
-                old := debug.SetPanicOnFault(true)
-                defer debug.SetPanicOnFault(old)
-            }
-            err = c.spec.Start(ctx)
-            completed = true
-        })
-    })
-}
-```
+## 4. Exit classification
 
-Details that the reference libraries get wrong or omit:
+The loop decides from the child's own state, not from the returned error.
 
-- **`runtime.Goexit` detection** via the `completed` flag. `scope` and `oversight` treat this as a
-  clean nil-error exit; here it is a distinct `*GoexitError` (default policy: treat as failure).
-- **Panic-in-defer inside `Start`**: the outermost recover still catches it; the *original* panic
-  is lost by the runtime, so the doc contract says "wrap cleanup panics yourself if you need
-  both." The guard cannot fix language semantics, only never crash.
-- **Stack capture at recover point**, not at exit-message processing — `debug.Stack()` inside the
-  deferred recover yields the panicking frames.
-- **`debug.SetPanicOnFault`** (opt-in per supervisor): converts SIGSEGV-class faults from bad
-  `unsafe`/MMIO pointers into recoverable panics instead of process death. Directly useful for
-  register-poking children; documented as best-effort (fault in runtime internals still fatal).
-- **pprof labels**: every goroutine in the tree carries its path. A `goroutine` or `goroutineleak`
-  profile dump attributes any leak to an exact child (§8.4).
-- Typed extraction downstream uses 1.26 `errors.AsType`:
+| Exit | Class | Permanent | Transient | Temporary | Counts toward intensity |
+|---|---|---|---|---|---|
+| nil, state running | normal | restart | no | no | if restarted |
+| error, panic or Goexit, state running | failure | restart | restart | no | yes |
+| any exit, state stopping | stopped | per the reason for the stop | per the reason | no | no |
+| no exit within `Shutdown` | abandoned | per `OnAbandon` | per `OnAbandon` | no | no |
 
-```go
-if pe, ok := errors.AsType[*PanicError](err); ok { slog.Error("child panicked", "stack", pe.Stack) }
-```
+A OneForAll or RestForOne group restart counts as one restart. Every exit message carries the
+child's id and incarnation, and a message from an incarnation the loop no longer tracks is dropped
+as a late reap. A subtree that fails with `*AbandonedError` is the one exception to "never inspect
+the error": a parent does not restart it and fails with the same error.
 
----
+## 5. Stop and abandonment
 
-## 6. Cancellation and cause propagation
+1. The loop cancels the child's context with the cause: `ErrShutdown`, `ErrStopped` or
+   `*SiblingFailure`. Children see the parent's values but not its cancellation, so the cause is
+   always one of these (or the failure that shuts the tree down).
+2. The grace deadline is armed.
+3. An exit in time is a normal stop.
+4. If the deadline comes first, the child is *abandoned*: `EventAbandoned` is emitted and
+   `Spec.OnAbandon` applies.
 
-`context.WithCancelCause` everywhere; the cause is the supervision verdict, retrievable by the
-child and by post-mortem inspection:
-
-```go
-var (
-    ErrShutdown       = errors.New("supervise: supervisor shutting down")
-    ErrRestartCycle   = errors.New("supervise: restarted by strategy")
-)
-type SiblingFailure struct{ Sibling string; Err error } // cause for OneForAll/RestForOne victims
-```
-
-Rules:
-
-- Child contexts derive from the supervisor's context, which derives from the parent supervisor's
-  child context — cancelling any node cancels its entire subtree, transitively, with causes intact.
-- `context.WithoutCancel` is deliberately **not** offered in the API surface; detaching from the
-  tree is exactly the leak class this package exists to kill. Children needing background flush
-  get it via `Shutdown` grace, not detachment.
-- Values are never smuggled through context by the package itself.
-
----
-
-## 7. Restart engine (`policy.go`)
-
-### 7.1 Policies and strategies (oversight-compatible semantics)
-
-```go
-type Restart uint8  // Permanent (always), Transient (only on error/panic), Temporary (never)
-type Strategy uint8 // OneForOne, OneForAll, RestForOne
-```
-
-- `OneForAll` / `RestForOne` victims are cancelled with `SiblingFailure` cause, then wait for their
-  exit (through the same guard path — so a victim that panics during teardown is still contained),
-  then the affected set restarts **in declaration order** (Erlang ordering guarantee).
-- A restart never reuses the old context or channels; each incarnation is a fresh
-  `WithCancelCause`. Incarnation counter in the child record prevents a stale `exitMsg` from a
-  previous incarnation (possible after Abandoned→Reaped races) from being mistaken for the
-  current one — messages carry `(childID, incarnation)`.
-
-### 7.2 Intensity (restart storm) window
-
-Fixed-size ring of `time.Time` (capacity = `MaxRestarts`); a restart is admitted iff the oldest
-recorded restart is older than `Window`. Exceeding it fails the **supervisor** with
-`*IntensityError{Child, Restarts, Window}` — which, since a supervisor is itself a child of its
-parent, escalates up the tree exactly like Erlang. Root escalation returns from `Run`.
-
-### 7.3 Backoff
-
-Decorrelated jitter (no shared state, `math/rand/v2` top-level functions are already
-concurrency-safe and non-overridable):
-
-```go
-next = min(cap, rand.N(prev*3 - base) + base)   // rand/v2, integer duration domain
-```
-
-Pacing uses the supervisor loop's single `time.Timer`, multiplexed over pending restarts via a
-monotonic min-heap of due times — **no `time.After` in loops, ever**. (Go 1.27 makes timer
-channels synchronous, removing the classic `time.After` leak, but per-iteration allocation and
-late fires remain; one owned timer is strictly better and synctest-friendly.)
-
----
-
-## 8. Leak defenses
-
-### 8.1 The abandonment protocol (two-phase stop)
-
-Go cannot kill a goroutine; pretending otherwise is where other libraries leak. Sequence for any
-stop (individual, strategy victim, or full shutdown):
-
-1. `cancel(cause)`.
-2. Arm grace timer (`Spec.Shutdown`, default e.g. 5s; supervisor-wide default configurable).
-3. Exit arrives in time → normal path.
-4. Timer fires first → state `Abandoned`: supervisor decrements its liveness barrier, emits
-   `EventAbandoned` (name, tree path, elapsed, goroutine labels already in place for profiling),
-   increments an `expvar`-style counter, and — if `Spec.Critical` — escalates as a failure.
-5. If the goroutine *eventually* exits, its guard's `exitMsg` still fires (`late: true`);
-   supervisor logs `EventLateReap`. The books always balance.
-
-### 8.2 Liveness barrier
-
-`Supervisor.Run` returns only when `wg.Wait()` (all guards) completes **or** all remaining guards
-belong to Abandoned children — implemented by tracking a `live` count in the loop rather than
-waiting on the WaitGroup directly for the early-out; the WaitGroup remains the ground truth for
-the non-abandoned case. Result: shutdown is bounded by `max(Shutdown_i)`, never unbounded.
-
-### 8.3 `runtime.AddCleanup` tripwire
-
-On construction, each `Future[T]`/handle registers `runtime.AddCleanup(h, reportDroppedHandle, meta)`.
-If user code drops a handle for a still-running child without calling `Wait`/`Stop`, the cleanup
-(post-GC) emits `EventHandleDropped` — catching the "fire-and-forget a future" bug class that
-`scope` cannot see. Cleanup is unregistered on terminal states (1.24 API; unlike finalizers,
-cleanups don't resurrect and may run concurrently — the report path is a non-blocking event send).
-
-### 8.4 Runtime leak profile integration (1.26 experimental → 1.27 default)
-
-`leak_check.go` ships a test helper:
-
-```go
-func AssertNoLeaks(t *testing.T) {
-    t.Helper()
-    p := pprof.Lookup("goroutineleak") // GOEXPERIMENT=goroutineleakprofile on 1.26; default on 1.27
-    if p == nil { t.Skip("goroutineleak profile unavailable") }
-    var buf bytes.Buffer
-    p.WriteTo(&buf, 1) // triggers the leak-detecting GC cycle
-    if strings.Contains(buf.String(), "supervise.child") { t.Fatalf("leaked:\n%s", buf.String()) }
-}
-```
-
-Because §5 labels every child goroutine, the profile output self-attributes. Production services
-get `/debug/pprof/goroutineleak` for free via `net/http/pprof`.
-
-### 8.5 Channel discipline (internal invariants)
-
-- Every internal channel has exactly one closer, and it is the sender's owner.
-- Every blocking send/receive pairs with a lifetime guard (`<-s.done`) in a `select`.
-- `Future[T].Wait(ctx)` selects on result **and** caller ctx **and** supervisor done — a future
-  can never park a caller past the tree's lifetime.
-- No goroutine is created outside `spawn` (grep-enforceable: one `go`/`wg.Go` site in the package).
-
----
-
-## 9. API surface
-
-```go
-// Construction — options use 1.26 new(expr) for pointer-optional fields internally.
-func New(name string, opts ...Option) *Supervisor
-func (s *Supervisor) Add(spec Spec) error                    // pre-Run or live (mailbox)
-func (s *Supervisor) AddSupervisor(child *Supervisor, r Restart) error // tree composition
-func (s *Supervisor) Run(ctx context.Context) error          // blocks; lexical root binding
-func (s *Supervisor) Stop(name string) error                 // two-phase, §8.1
-func (s *Supervisor) Events() iter.Seq[Event]                // pull-based; ring-buffered, lossy-with-counter
-
-// Options
-WithStrategy(Strategy), WithIntensity(max int, window time.Duration),
-WithDefaultShutdown(time.Duration), WithDefaultBackoff(Backoff),
-WithPanicOnFault(), WithLogger(*slog.Logger), WithClock(Clock)
-
-// Futures (package-level on 1.26)
-func Go[T any](s *Supervisor, name string, fn func(ctx context.Context) (T, error)) *Future[T]
-func (f *Future[T]) Wait(ctx context.Context) (T, error)
-
-// Combinators (nursery/scope shapes, all supervision-backed)
-func All(ctx context.Context, fns ...func(context.Context) error) error          // join, errors.Join aggregate
-func Race(ctx context.Context, fns ...func(context.Context) error) error         // first completion wins, rest cancelled+reaped
-func Replicate(ctx context.Context, n int, fn func(ctx context.Context, i int) error) error
-```
-
-Go 1.27 sugar (`sugar_go127.go`, `//go:build go1.27` — generic methods require the file's language
-version ≥ 1.27, so it is build-tag isolated while `go.mod` can stay at 1.26):
-
-```go
-func (s *Supervisor) Spawn[T any](name string, fn func(context.Context) (T, error)) *Future[T]
-```
-
-Logging: events bridge to `slog`; users fanning out to multiple sinks (console + OTLP-ish shipper)
-use 1.26 `slog.NewMultiHandler` — the package takes one `*slog.Logger` and stays agnostic.
-
-Error taxonomy (all extractable via `errors.AsType`): `*PanicError`, `*GoexitError`,
-`*AbandonedError`, `*IntensityError`, `SiblingFailure`; aggregates via `errors.Join`.
-
----
-
-## 10. Concurrency invariants (checklist form)
-
-1. One goroutine mutates supervisor state (the loop). Everything else is message passing.
-2. One `go` site (the guard). Every goroutine carries pprof labels.
-3. No unguarded blocking channel op anywhere.
-4. No `time.After`; one owned timer + heap.
-5. No context detachment API.
-6. Restart incarnations are versioned; stale messages are dropped by version check.
-7. `Run` termination is bounded: `O(max child Shutdown)` after cancellation.
-8. Zero allocations in steady state after warm-up (ring buffers, reused timer, value-type
-   messages ≤ 80 B to hit 1.27 size-specialized malloc fast path when they do occur).
-
----
-
-## 11. Testing strategy
-
-- **`testing/synctest`** for everything time-dependent: intensity windows, backoff schedules,
-  grace timers, abandonment — deterministic, instant, no flakes. The injectable `Clock` exists
-  only to keep non-synctest benchmarks honest; under `synctest.Test` the real clock is already
-  virtualized. 1.27's `synctest.Sleep` (sleep+wait) tightens restart-ordering tests.
-- **Race detector** on the full matrix; the actor design should make it structurally quiet.
-- **`AssertNoLeaks`** (§8.4) appended to every test via `t.Cleanup`.
-- Fault-injection children: panicker, goexiter, ctx-ignorer (abandonment path), defer-panicker,
-  fast-crash-loop (intensity), slow-stopper (grace boundary), fault-toucher (with `PanicOnFault`).
-- Fuzz the loop with randomized command/exit interleavings (property: books balance — spawned ==
-  reaped + abandoned_live; abandoned_live == 0 after late reaps drain).
-
----
-
-## 12. Go 1.26 / 1.27 feature usage matrix
-
-| Feature | Version | Use here |
+| `OnAbandon` | Behaviour | Use for |
 |---|---|---|
-| `errors.AsType[T]` | 1.26 | typed extraction of `*PanicError` etc. |
-| `new(expr)` | 1.26 | option defaults / pointer-optional Spec fields |
-| `goroutineleak` pprof profile | 1.26 exp / **1.27 default** | CI leak assertions, prod endpoint |
-| Green Tea GC | 1.26 default | cheaper frequent small exits/restarts; nothing to do, benefits ring/msg design |
-| `slog.NewMultiHandler` | 1.26 | user-side event fan-out |
-| Heap base randomization | 1.26 | free hardening, no action |
-| Generic methods | **1.27** | `s.Spawn[T]` sugar (build-tagged) |
-| `synctest.Sleep` | 1.27 | deterministic pacing tests |
-| Synchronous `time` channels (asynctimerchan removed) | 1.27 | documented rationale for owned-timer design |
-| Size-specialized malloc (<80 B) | 1.27 | message structs sized under threshold |
-| `sync.WaitGroup.Go` | 1.25 | guard spawn |
-| `context.WithCancelCause` | 1.20 | verdict-carrying cancellation |
-| `runtime.AddCleanup` | 1.24 | dropped-handle tripwire |
-| `math/rand/v2` | 1.22 | jittered backoff |
-| `iter.Seq` | 1.23 | `Events()` |
+| `Hold` (default) | The slot stays occupied. A late exit releases it and the restart policy then applies; a group restart waits for it. If `HoldLimit` elapses first, `EventHoldExpired` is emitted and the supervisor fails with `*AbandonedError`, which parents propagate without restarting. | anything that owns hardware, a socket, a file or a lock |
+| `Replace` | A new incarnation starts while the old goroutine still runs; the old exit is dropped as a late reap. | stateless, idempotent children |
 
-Not used: `runtime/secret`, `simd/archsimd` (irrelevant); `sync.Map`/mutexes (actor model);
-`x/sync/errgroup` (forbidden and unnecessary — `All` covers it with panic safety errgroup lacks).
+During shutdown nothing is held or replaced, so `Run` returns within the largest grace after
+cancellation and the goroutine stays a straggler in `Stats().Live`. The default grace of a child
+that is a nested supervisor covers the time its subtree needs to stop.
 
----
+`HoldLimit` defaults to `HoldLimitFactor` (4) graces. When it expires, the tree fails and the root's
+`Run` returns the `*AbandonedError`. That error, and `EventHoldExpired`, are what a platform uses to
+stop feeding its hardware watchdog (layer 4).
 
-## 13. Portability note (TamaGo)
+## 6. Restart engine
 
-The core (`context`, `sync`, `time`, `errors`, `runtime`, `math/rand/v2`, `iter`, `internal/ring`)
-is TamaGo-clean. `runtime/pprof` labels, `log/slog`, and `runtime.AddCleanup` degrade gracefully;
-gate the pprof-label wrap and `leak_check.go` behind a `supervise_minimal` build tag if targeting
-bare metal, keeping the FSM, guard, restart engine, and abandonment protocol byte-identical. The
-zero-steady-state-allocation invariant (§10.8) was chosen with that target in mind.
+Policies (`Permanent`, `Transient`, `Temporary`), strategies (`OneForOne`, `OneForAll`,
+`RestForOne`; victims restart in declaration order) and the restart-intensity ring are as in Erlang.
+Exceeding the intensity fails the supervisor with `*IntensityError`, which escalates up the tree.
 
----
+Backoff is decorrelated jitter, validated when it is configured (`0 < Base <= Cap`):
 
-## 14. Failure-mode walkthrough (worked example)
+```go
+hi := min(b.Cap, prev*3)
+if hi <= b.Base {
+	return b.Base
+}
+return b.Base + r.N(hi-b.Base) // (*rand.Rand).N, Go 1.27
+```
 
-Tree: `root(OneForOne) → net(OneForAll){dhcp, redfish, ntp}`.
+`r` is owned by the loop; `Config.Seed` makes it reproducible. `prev` goes back to zero, so the next
+delay is `Base`, once an incarnation has run for `Backoff.ResetAfter` (by default the intensity
+window, or a minute without intensity).
 
-1. `redfish` panics → guard converts to `*PanicError` w/ stack → `exitMsg`.
-2. `net` loop: strategy OneForAll → cancel `dhcp`, `ntp` with `SiblingFailure{redfish}`.
-3. `ntp` ignores ctx → grace 5 s → `Abandoned`, `EventAbandoned{net/ntp}`, counter++.
-4. Intensity check passes → backoff (decorrelated jitter) → respawn `dhcp`, `redfish`, and a
-   **new incarnation** of `ntp` (abandoned one still tracked; its labels distinguish incarnations
-   in any goroutine profile).
-5. Old `ntp` finally returns 40 s later → late `exitMsg{late:true}` → `EventLateReap`, counter--.
-6. If `redfish` crash-loops past 5 restarts/60 s → `net` fails with `*IntensityError` → `root`
-   applies its own policy to the `net` subtree; if root exceeds too, `Run` returns the joined
-   escalation chain.
+A child stopped with `Stop` leaves the restart set it may be part of; it is not restarted.
 
-At no point can any of these paths block shutdown indefinitely, lose an exit, or leave a goroutine
-unaccounted for.
+## 7. Events, stats and snapshots
+
+- `Events() <-chan Event` is one bounded channel for the whole tree, closed when the root's `Run`
+  returns. A full buffer drops the event and counts it in `Stats().EventsDropped`. With
+  `Config.Logger` set the root drains the channel itself, so nothing else should receive from it.
+- `Stats()` returns `Live`, `Restarts` and `EventsDropped` for the tree.
+- `Snapshot()` returns a `Tree` of plain data (names, states, restart policies, start counts,
+  subtrees), before, during and after `Run`. `StateAbandoned` covers both a held slot and one given
+  up.
+
+## 8. Futures
+
+`s.Spawn[T](name, fn)` is a generic method (Go 1.27). It runs `fn` in a guarded goroutine of the
+supervisor, with a context cancelled with `ErrShutdown` when the supervisor stops, and returns a
+`*Future[T]` with `Wait(ctx)` and `Done()`. A child that spawns must not return before its futures
+have finished.
+
+## 9. Fault domains
+
+In Go the fault domain of anything `recover` cannot see is the whole process, so resilience needs
+four layers; `supervise` is layers 1 and 2.
+
+| Layer | Handles | Mechanism |
+|---|---|---|
+| 1. Guard | panic, `runtime.Goexit`, opt-in memory faults, in guarded goroutines | `recover`, the `completed` flag, `debug.SetPanicOnFault` |
+| 2. Tree | crash loops, hung children, dependent restarts | policies, intensity, abandonment and holds, escalation |
+| 3. Crash capture | what nothing can contain | `debug.SetCrashOutput` into a retained record; Go 1.27 tracebacks print the `supervise.path` label of the owning child |
+| 4. External restart | process or system death | the init system, or on bare metal a hardware watchdog with a reset reason and crash record |
+
+Not containable in process: runtime fatal errors (concurrent map access, stack overflow, out of
+memory, unlock of an unlocked mutex, any runtime throw), `os.Exit` and `log.Fatal` in any
+dependency, a panic in a goroutine the guard did not start (including the callbacks of
+`time.AfterFunc`, `context.AfterFunc` and `runtime.AddCleanup`), and crashes in foreign code.
+
+Rules that follow for first-party code:
+
+- `Start` returns only after every goroutine it caused has exited.
+- No bare `go` statement, `time.AfterFunc` or `context.AfterFunc` outside the guard (`gostmt`).
+- A library that owns background goroutines and has a `Close` runs as its own child: construct,
+  block on `<-ctx.Done()`, call `Close`, all on the guarded goroutine.
+- Attribution survives into library goroutines (labels are inherited at `go`); cancellation only if
+  the library passes the context on; panic containment and accounting never do.
+
+## 10. Tests
+
+All time-dependent behaviour is tested in `testing/synctest` bubbles with `synctest.Sleep`; nothing
+sleeps in real time. `AssertNoLeaks` reads the `goroutineleak` profile (default in Go 1.27, and its
+output carries goroutine labels) and fails on a goroutine that still has a `supervise.path` label. It
+does not see goroutines that are blocked on something a running goroutine still references, so a
+straggler check should also compare `Stats().Live`. A Hegel test in `internal/proptest` runs random
+trees through random failures and checks that a Hold slot never has two incarnations alive, that
+`Stats().Live` equals the number of running incarnations, and that `Run` returns.
+
+## 11. Not done
+
+- `All`, `Race` and `Replicate` combinators.
+- The `runtime.AddCleanup` tripwire for dropped futures.
+- A min-heap of deadlines: the loop scans its children, which is fine for dozens.
+- A root loop tick for watchdog gating, and the crash record. The hooks are `EventHoldExpired` and
+  the error returned by `Run`.
+- `Backoff`, `Intensity` and the strategy are per supervisor and child, not changeable while
+  running.
