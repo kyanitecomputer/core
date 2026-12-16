@@ -72,7 +72,7 @@ func TestSetCertificateValidates(t *testing.T) {
 }
 
 func TestRedirectHandler(t *testing.T) {
-	req := httptest.NewRequest("GET", "http://bmc.local:80/nodes?x=1", nil)
+	req := httptest.NewRequest(http.MethodGet, "http://bmc.local:80/nodes?x=1", nil)
 	rec := httptest.NewRecorder()
 	RedirectHandler().ServeHTTP(rec, req)
 	resp := rec.Result()

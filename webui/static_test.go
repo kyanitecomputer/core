@@ -30,7 +30,7 @@ func do(h http.Handler, method, target, acceptEnc string) *http.Response {
 
 func TestSPAServesAsset(t *testing.T) {
 	resp := do(SPAHandler(testAssets()), "GET", "/favicon.svg", "")
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 	if ct := resp.Header.Get("Content-Type"); ct != "image/svg+xml" {
@@ -41,7 +41,7 @@ func TestSPAServesAsset(t *testing.T) {
 func TestSPAFallbackToIndex(t *testing.T) {
 	// A deep client-side route with no matching file must return index.html.
 	resp := do(SPAHandler(testAssets()), "GET", "/nodes/abc", "")
-	if resp.StatusCode != 200 {
+	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 	if ct := resp.Header.Get("Content-Type"); ct != "text/html; charset=utf-8" {
