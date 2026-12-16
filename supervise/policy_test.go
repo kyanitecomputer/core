@@ -107,7 +107,7 @@ func restartDelays(t *testing.T, b Backoff, mod func(*Config), lives ...time.Dur
 		}})
 		events := collectEvents(s)
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(s, ctx)
+		errc := runAsync(ctx, s)
 		synctest.Sleep(24 * time.Hour)
 		cancel()
 		<-errc

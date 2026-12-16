@@ -68,7 +68,7 @@ func TestSnapshotRunningAndFinal(t *testing.T) {
 		}
 
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(s, ctx)
+		errc := runAsync(ctx, s)
 		synctest.Wait()
 
 		got := s.Snapshot()

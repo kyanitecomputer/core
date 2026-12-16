@@ -46,7 +46,7 @@ func mustAdd(t testing.TB, s *Supervisor, specs ...Spec) {
 }
 
 // runAsync runs s in its own goroutine and returns a channel for its result.
-func runAsync(s *Supervisor, ctx context.Context) <-chan error {
+func runAsync(ctx context.Context, s *Supervisor) <-chan error {
 	errc := make(chan error, 1)
 	go func() { errc <- s.Run(ctx) }()
 	return errc

@@ -180,7 +180,7 @@ func (s *Supervisor) begin(ctx context.Context) (*loop, error) {
 	if s.cur != nil || (s.ran && s.shared.owner == s) {
 		return nil, ErrStarted
 	}
-	l := newLoop(s, ctx)
+	l := newLoop(ctx, s)
 	for _, spec := range s.specs {
 		l.spawn(l.createChild(spec))
 		l.active++

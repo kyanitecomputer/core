@@ -510,7 +510,7 @@ func TestExpiredInQueue(t *testing.T) {
 			return g.login(ctx, req)
 		},
 	})
-	first := callAsync(h.client, t.Context(), "first")
+	first := callAsync(t.Context(), h.client, "first")
 	g.awaitStarted(t, 1)
 
 	// The second request carries a one millisecond timeout and queues behind the
@@ -567,7 +567,7 @@ func TestWorkers(t *testing.T) {
 		h := start(t, setup{cfg: natsrpc.Config{Workers: n}, login: g.login})
 		results := make([]<-chan result, n)
 		for i := range results {
-			results[i] = callAsync(h.client, t.Context(), strconv.Itoa(i))
+			results[i] = callAsync(t.Context(), h.client, strconv.Itoa(i))
 		}
 		g.awaitStarted(t, n) // all in their handlers at once
 		close(g.release)
@@ -583,7 +583,7 @@ func TestWorkers(t *testing.T) {
 		h := start(t, setup{cfg: natsrpc.Config{Workers: 2, QueueSize: n}})
 		results := make([]<-chan result, n)
 		for i := range results {
-			results[i] = callAsync(h.client, t.Context(), strconv.Itoa(i))
+			results[i] = callAsync(t.Context(), h.client, strconv.Itoa(i))
 		}
 		for i, ch := range results {
 			if r := await(t, ch); r.err != nil || r.resp.GetUsername() != strconv.Itoa(i) {
@@ -595,9 +595,9 @@ func TestWorkers(t *testing.T) {
 	t.Run("a full queue refuses", func(t *testing.T) {
 		g := newGate()
 		h := start(t, setup{cfg: natsrpc.Config{Workers: 1, QueueSize: 1}, login: g.login})
-		first := callAsync(h.client, t.Context(), "first")
+		first := callAsync(t.Context(), h.client, "first")
 		g.awaitStarted(t, 1)
-		second := callAsync(h.client, t.Context(), "second")
+		second := callAsync(t.Context(), h.client, "second")
 		awaitRequests(t, h.server.Service(), 2)
 
 		_, err := h.client.Login(t.Context(), &v1.LoginRequest{Username: "third"})
@@ -640,9 +640,9 @@ func TestShutdown(t *testing.T) {
 	t.Run("queued calls are answered unavailable", func(t *testing.T) {
 		g := newGate()
 		h := start(t, setup{cfg: natsrpc.Config{Workers: 1, QueueSize: 1}, login: g.login})
-		first := callAsync(h.client, t.Context(), "first")
+		first := callAsync(t.Context(), h.client, "first")
 		g.awaitStarted(t, 1)
-		second := callAsync(h.client, t.Context(), "second")
+		second := callAsync(t.Context(), h.client, "second")
 		awaitRequests(t, h.server.Service(), 2)
 
 		h.stop(t) // cancels the running call too
@@ -679,7 +679,7 @@ func TestShutdown(t *testing.T) {
 // TestNoWorkerQueues shows that requests wait for Start rather than failing.
 func TestNoWorkerQueues(t *testing.T) {
 	h := start(t, setup{noWorker: true})
-	pending := callAsync(h.client, t.Context(), "early")
+	pending := callAsync(t.Context(), h.client, "early")
 	awaitRequests(t, h.server.Service(), 1)
 
 	ctx, cancel := context.WithCancel(t.Context())

@@ -65,7 +65,7 @@ func TestAbandonOnStop(t *testing.T) {
 				)
 				events := collectEvents(s)
 				ctx, cancel := context.WithCancel(context.Background())
-				errc := runAsync(s, ctx)
+				errc := runAsync(ctx, s)
 				synctest.Wait()
 
 				if err := s.Stop(ctx, "stubborn"); err != nil {
@@ -140,7 +140,7 @@ func TestAbandonDuringGroupRestart(t *testing.T) {
 					}},
 				)
 				ctx, cancel := context.WithCancel(context.Background())
-				errc := runAsync(s, ctx)
+				errc := runAsync(ctx, s)
 				synctest.Wait() // trigger failed at t=0 and is in backoff
 
 				if tt.releaseAfter > 0 {
@@ -190,7 +190,7 @@ func TestHoldLimit(t *testing.T) {
 				spec.Name, spec.Start = "stubborn", f.start
 				mustAdd(t, s, spec)
 				events := collectEvents(s)
-				errc := runAsync(s, context.Background())
+				errc := runAsync(context.Background(), s)
 				synctest.Wait()
 
 				start := time.Now()
@@ -232,7 +232,7 @@ func TestHoldExpiryEscalatesThroughTheTree(t *testing.T) {
 		}
 		mustAdd(t, root, Spec{Name: "other", Start: blockUntilDone})
 		events := collectEvents(root)
-		errc := runAsync(root, context.Background())
+		errc := runAsync(context.Background(), root)
 		synctest.Wait()
 
 		if err := sub.Stop(context.Background(), "owner"); err != nil {
@@ -273,7 +273,7 @@ func TestStopReleasesAHeldGroupMember(t *testing.T) {
 			Spec{Name: "stubborn", Start: f.start},
 		)
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(s, ctx)
+		errc := runAsync(ctx, s)
 		synctest.Sleep(2 * grace) // the group waits for the held stubborn
 
 		if got := triggerRuns.Load(); got != 1 {
