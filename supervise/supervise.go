@@ -389,7 +389,7 @@ func (s *Supervisor) beginRestart(c *child, err error) {
 		}
 		switch a.state {
 		case stRunning:
-			a.cancel(SiblingFailure{Sibling: c.spec.Name, Err: err})
+			a.cancel(&SiblingFailure{Sibling: c.spec.Name, Err: err})
 			a.state = stStopping
 			a.graceUntil = now.Add(s.graceFor(a))
 		case stBackoff:
