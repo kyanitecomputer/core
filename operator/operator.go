@@ -14,7 +14,8 @@
 // The configuration model is a plain struct with a [DefaultConfig] baseline,
 // not functional options, keeping memory ownership explicit and avoiding the
 // closure/slice allocations variadic options imply on constrained targets. The
-// Services slice is owned by the caller; the operator never grows it.
+// Services slice is owned by the caller; the operator never grows it. The
+// supervisor is configured through [Config.Supervise], a [supervise.Config].
 //
 //	svcs := []operator.Service{
 //		operator.PermanentFunc("net-tx", netLoop),
@@ -35,6 +36,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"time"
 
 	"src.kyanite.computer/core/service"
 	"src.kyanite.computer/core/supervise"
@@ -46,13 +48,23 @@ const DefaultName = "operator"
 // Operator is itself a service, so it can be nested or tested uniformly.
 var _ service.Service = (*Operator)(nil)
 
-// Service pairs a supervised unit of work with its restart policy for
+// Service pairs a supervised unit of work with its supervision settings for
 // declarative registration with an [Operator].
 type Service struct {
 	// Service is the unit of work to supervise.
 	Service service.Service
 	// Restart controls whether and when the service is restarted.
 	Restart supervise.Restart
+	// Shutdown is the grace the service gets to stop before it is abandoned.
+	// Zero uses the supervisor default.
+	Shutdown time.Duration
+	// OnAbandon says what happens to a service that ignores cancellation. The
+	// zero value, [supervise.Hold], keeps its slot until it exits; use
+	// [supervise.Replace] only for stateless services.
+	OnAbandon supervise.AbandonPolicy
+	// PanicOnFault turns memory faults in the service (bad MMIO pointers) into
+	// panics the supervisor contains.
+	PanicOnFault bool
 }
 
 // Permanent wraps svc so it is always restarted when it stops (the policy for
@@ -94,9 +106,11 @@ type Config struct {
 	// runtime/debug.SetMemoryLimit before services start. A value <= 0 leaves
 	// the runtime default in place.
 	MemoryLimit int64
-	// Backoff is the supervisor restart backoff. A zero-value Backoff is
-	// replaced with [supervise.DefaultBackoff].
-	Backoff supervise.Backoff
+	// Supervise configures the supervisor: strategy, restart intensity,
+	// default shutdown grace and backoff, event buffer and logger. Start from
+	// [DefaultConfig], whose logger is slog.Default() at the time of the call,
+	// so initialise telemetry first.
+	Supervise supervise.Config
 	// Services is the caller-owned set of services to supervise. The operator
 	// reads this slice but never appends to it.
 	Services []Service
@@ -105,17 +119,14 @@ type Config struct {
 // DefaultConfig returns a baseline configuration by value.
 func DefaultConfig() Config {
 	return Config{
-		Name:    DefaultName,
-		Backoff: supervise.DefaultBackoff,
+		Name:      DefaultName,
+		Supervise: supervise.DefaultConfig(),
 	}
 }
 
 func (c *Config) normalize() {
 	if c.Name == "" {
 		c.Name = DefaultName
-	}
-	if c.Backoff.Base == 0 && c.Backoff.Cap == 0 {
-		c.Backoff = supervise.DefaultBackoff
 	}
 }
 
@@ -126,18 +137,15 @@ type Operator struct {
 	sup *supervise.Supervisor
 }
 
-// New returns an Operator configured by cfg. Unset fields are filled from
-// [DefaultConfig]. It fails if the supervisor configuration or a service is
-// invalid.
+// New returns an Operator configured by cfg. An empty Name becomes
+// [DefaultName] and zero fields of [Config.Supervise] take the supervise
+// defaults. It fails if the supervisor configuration or a service is invalid.
 //
 // The supervision tree is assembled here, so [Operator.Tree] can describe the
-// services before Run starts them. The supervisor logs through slog.Default()
-// as set at this point, so initialise telemetry before calling New.
+// services before Run starts them.
 func New(cfg Config) (*Operator, error) {
 	cfg.normalize()
-	supCfg := supervise.DefaultConfig()
-	supCfg.DefaultBackoff = cfg.Backoff
-	sup, err := supervise.New(cfg.Name, supCfg)
+	sup, err := supervise.New(cfg.Name, cfg.Supervise)
 	if err != nil {
 		return nil, fmt.Errorf("operator %s: %w", cfg.Name, err)
 	}
@@ -146,9 +154,12 @@ func New(cfg Config) (*Operator, error) {
 			continue
 		}
 		err := sup.Add(supervise.Spec{
-			Name:    s.Service.Name(),
-			Start:   s.Service.Start,
-			Restart: s.Restart,
+			Name:         s.Service.Name(),
+			Start:        s.Service.Start,
+			Restart:      s.Restart,
+			Shutdown:     s.Shutdown,
+			OnAbandon:    s.OnAbandon,
+			PanicOnFault: s.PanicOnFault,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("operator %s: %w", cfg.Name, err)
@@ -164,7 +175,9 @@ func (o *Operator) Name() string { return o.cfg.Name }
 // configured service until ctx is cancelled. An Operator runs once. A panic,
 // Goexit, or error in one service never propagates to the others: the
 // supervisor contains and restarts it per its policy. Run returns the
-// supervisor's result (ctx.Err() on graceful shutdown).
+// supervisor's result: ctx.Err() on graceful shutdown, or the error that
+// failed the tree, for example a [*supervise.AbandonedError] for a service
+// that could not be stopped, which a platform treats as a reason to reset.
 func (o *Operator) Run(ctx context.Context) error {
 	if o.cfg.MemoryLimit > 0 {
 		debug.SetMemoryLimit(o.cfg.MemoryLimit)
@@ -178,6 +191,10 @@ func (o *Operator) Run(ctx context.Context) error {
 // runs the states are the supervisor's own; after it returned they are final.
 // Safe to call from any goroutine.
 func (o *Operator) Tree() supervise.Tree { return o.sup.Snapshot() }
+
+// Stats returns the supervisor's counters. It is safe to call from any
+// goroutine.
+func (o *Operator) Stats() supervise.Stats { return o.sup.Stats() }
 
 // Start satisfies [service.Service] so an Operator can be nested as a child of
 // another supervisor. It is equivalent to [Operator.Run].
