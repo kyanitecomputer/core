@@ -27,7 +27,7 @@ type exitMsg struct {
 //   - a normal error return,
 //   - a panic (→ *PanicError with the stack at the recover point),
 //   - runtime.Goexit (→ *GoexitError, detected via the completed flag),
-//   - an optional memory fault (→ panic, if WithPanicOnFault is set).
+//   - an optional memory fault (→ panic, if Spec.PanicOnFault is set).
 func (s *Supervisor) spawn(c *child) {
 	ctx, cancel := context.WithCancelCause(s.ctx)
 	c.cancel = cancel
@@ -37,7 +37,7 @@ func (s *Supervisor) spawn(c *child) {
 	id := c.id
 	name := c.spec.Name
 	start := c.spec.Start
-	panicOnFault := s.panicOnFault
+	panicOnFault := c.spec.PanicOnFault
 
 	s.emit(Event{Kind: EventStarted, Tree: s.path, Child: name, At: s.now()})
 

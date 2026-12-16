@@ -1,0 +1,107 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+// Copyright (c) The Kyanite Authors
+
+package supervise
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"time"
+)
+
+// DefaultEventBuffer is the lifecycle-event buffer used when
+// [Config.EventBuffer] is zero.
+const DefaultEventBuffer = 64
+
+// DefaultShutdown is the grace period between cancelling a child and declaring
+// it abandoned, used when neither the Spec nor [Config.DefaultShutdown] sets one.
+const DefaultShutdown = 5 * time.Second
+
+// ErrInvalidConfig is wrapped by the errors [Config.Normalize] and [New] return.
+var ErrInvalidConfig = errors.New("supervise: invalid config")
+
+// ErrInvalidSpec is wrapped by the errors [Supervisor.Add] returns for a Spec
+// that cannot be supervised.
+var ErrInvalidSpec = errors.New("supervise: invalid spec")
+
+// Config describes a [Supervisor]. Start from [DefaultConfig], change what the
+// platform needs and pass it to [New], which calls [Config.Normalize].
+type Config struct {
+	// Strategy is the restart strategy. The zero value is [OneForOne].
+	Strategy Strategy
+	// Intensity bounds restarts per child. The zero value disables the limit.
+	Intensity Intensity
+	// DefaultShutdown is the shutdown grace of a child whose Spec leaves
+	// Shutdown zero. Zero means [DefaultShutdown].
+	DefaultShutdown time.Duration
+	// DefaultBackoff is the restart backoff of a child whose Spec leaves
+	// Backoff zero. The zero value means [DefaultBackoff].
+	DefaultBackoff Backoff
+	// EventBuffer is the capacity of the [Supervisor.Events] stream. Zero means
+	// [DefaultEventBuffer].
+	EventBuffer int
+	// Logger receives every lifecycle event. Nil disables logging.
+	Logger *slog.Logger
+}
+
+// DefaultConfig returns the baseline configuration. Its Logger is
+// slog.Default() as set at the time of the call.
+func DefaultConfig() Config {
+	return Config{
+		Strategy:        OneForOne,
+		DefaultShutdown: DefaultShutdown,
+		DefaultBackoff:  DefaultBackoff,
+		EventBuffer:     DefaultEventBuffer,
+		Logger:          slog.Default(),
+	}
+}
+
+// Normalize fills zero fields from [DefaultConfig] and reports the first
+// invalid value as an error wrapping [ErrInvalidConfig].
+func (c *Config) Normalize() error {
+	if c.DefaultShutdown == 0 {
+		c.DefaultShutdown = DefaultShutdown
+	}
+	if c.DefaultBackoff == (Backoff{}) {
+		c.DefaultBackoff = DefaultBackoff
+	}
+	if c.EventBuffer == 0 {
+		c.EventBuffer = DefaultEventBuffer
+	}
+	switch {
+	case c.Strategy > RestForOne:
+		return fmt.Errorf("%w: unknown strategy %d", ErrInvalidConfig, c.Strategy)
+	case c.DefaultShutdown < 0:
+		return fmt.Errorf("%w: negative default shutdown %s", ErrInvalidConfig, c.DefaultShutdown)
+	case c.EventBuffer < 0:
+		return fmt.Errorf("%w: negative event buffer %d", ErrInvalidConfig, c.EventBuffer)
+	}
+	if err := c.Intensity.validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if err := c.DefaultBackoff.validate(); err != nil {
+		return fmt.Errorf("%w: default %w", ErrInvalidConfig, err)
+	}
+	return nil
+}
+
+// validate checks the fields of a Spec that Add can verify without a Config.
+func (s *Spec) validate() error {
+	switch {
+	case s.Name == "":
+		return fmt.Errorf("%w: empty name", ErrInvalidSpec)
+	case s.Start == nil:
+		return fmt.Errorf("%w: %q has no Start", ErrInvalidSpec, s.Name)
+	case s.Restart > Temporary:
+		return fmt.Errorf("%w: %q has unknown restart policy %d", ErrInvalidSpec, s.Name, s.Restart)
+	case s.Shutdown < 0:
+		return fmt.Errorf("%w: %q has negative shutdown %s", ErrInvalidSpec, s.Name, s.Shutdown)
+	}
+	if s.Backoff != (Backoff{}) {
+		if err := s.Backoff.validate(); err != nil {
+			return fmt.Errorf("%w: %q: %w", ErrInvalidSpec, s.Name, err)
+		}
+	}
+	return nil
+}

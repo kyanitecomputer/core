@@ -148,7 +148,12 @@ func (s *Server) Start(ctx context.Context) error {
 		return ErrClosed
 	}
 
-	sup := supervise.New(s.Name(), supervise.WithLogger(s.cfg.Logger))
+	supCfg := supervise.DefaultConfig()
+	supCfg.Logger = s.cfg.Logger
+	sup, err := supervise.New(s.Name(), supCfg)
+	if err != nil {
+		return err
+	}
 	for i := range s.cfg.Workers {
 		err := sup.Add(supervise.Spec{
 			Name:    fmt.Sprintf("worker-%d", i),
@@ -159,7 +164,7 @@ func (s *Server) Start(ctx context.Context) error {
 			return err
 		}
 	}
-	err := sup.Run(ctx)
+	err = sup.Run(ctx)
 	if ctx.Err() == nil {
 		return err
 	}

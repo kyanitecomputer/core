@@ -24,9 +24,7 @@ package supervise
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"log/slog"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -34,26 +32,12 @@ import (
 	"src.kyanite.computer/core/supervise/internal/ring"
 )
 
-// DefaultEventBuffer is the lifecycle-event stream buffer used when
-// [WithEventBuffer] is not supplied.
-const DefaultEventBuffer = 64
-
-// DefaultShutdown is the grace period between cancelling a child and declaring
-// it abandoned, when a Spec does not override it.
-const DefaultShutdown = 5 * time.Second
-
 // Supervisor runs and restarts a set of children under an actor loop. Construct
 // one with [New], register children with [Add], then call [Run].
 type Supervisor struct {
-	name         string
-	path         string
-	log          *slog.Logger
-	strategy     Strategy
-	intensity    Intensity
-	defShutdown  time.Duration
-	defBackoff   Backoff
-	panicOnFault bool
-	eventBuf     int
+	name string
+	path string
+	cfg  Config
 
 	// mu guards specs and started only across the Add/Run setup handoff. It is
 	// never taken on the exit/restart hot path (that is single-owner loop
@@ -73,6 +57,7 @@ type Supervisor struct {
 	// the event and increments droppedEvents.
 	events        chan Event
 	droppedEvents atomic.Uint64
+	restarts      atomic.Uint64
 
 	// Runtime state, owned by the Run loop goroutine after Run starts.
 	ctx        context.Context
@@ -105,63 +90,22 @@ type stopCommand struct {
 func (addCommand) isCommand()  {}
 func (stopCommand) isCommand() {}
 
-// Option configures a [Supervisor].
-type Option func(*Supervisor)
-
-// WithStrategy sets the restart strategy. (Slice 1 honors OneForOne; the other
-// strategies are accepted but treated as OneForOne until a later slice.)
-func WithStrategy(st Strategy) Option { return func(s *Supervisor) { s.strategy = st } }
-
-// WithIntensity bounds restarts to max within window; exceeding it fails the
-// supervisor. A max <= 0 disables the limit (the default).
-func WithIntensity(max int, window time.Duration) Option {
-	return func(s *Supervisor) { s.intensity = Intensity{MaxRestarts: max, Window: window} }
-}
-
-// WithDefaultShutdown sets the default per-child shutdown grace.
-func WithDefaultShutdown(d time.Duration) Option {
-	return func(s *Supervisor) { s.defShutdown = d }
-}
-
-// WithDefaultBackoff sets the default restart backoff.
-func WithDefaultBackoff(b Backoff) Option { return func(s *Supervisor) { s.defBackoff = b } }
-
-// WithPanicOnFault makes children convert memory faults (bad unsafe/MMIO
-// pointers) into recoverable panics via debug.SetPanicOnFault. Useful for
-// register-poking children; best-effort (faults in runtime internals stay
-// fatal).
-func WithPanicOnFault() Option { return func(s *Supervisor) { s.panicOnFault = true } }
-
-// WithLogger sets the slog.Logger for lifecycle events. Defaults to
-// slog.Default().
-func WithLogger(l *slog.Logger) Option { return func(s *Supervisor) { s.log = l } }
-
-// WithEventBuffer sets the capacity of the [Supervisor.Events] stream buffer.
-// Defaults to [DefaultEventBuffer]. A slow or absent consumer causes overflow
-// events to be dropped (counted by [Supervisor.DroppedEvents]); the supervisor
-// loop never blocks on event delivery.
-func WithEventBuffer(n int) Option { return func(s *Supervisor) { s.eventBuf = n } }
-
-// New returns a Supervisor named name.
-func New(name string, opts ...Option) *Supervisor {
-	s := &Supervisor{
-		name:        name,
-		path:        name,
-		log:         slog.Default(),
-		strategy:    OneForOne,
-		defShutdown: DefaultShutdown,
-		defBackoff:  DefaultBackoff,
-		eventBuf:    DefaultEventBuffer,
-		runStarted:  make(chan struct{}),
+// New returns a Supervisor named name, configured by cfg after
+// [Config.Normalize]. The error wraps [ErrInvalidConfig].
+func New(name string, cfg Config) (*Supervisor, error) {
+	if name == "" {
+		return nil, fmt.Errorf("%w: empty name", ErrInvalidConfig)
 	}
-	for _, o := range opts {
-		o(s)
+	if err := cfg.Normalize(); err != nil {
+		return nil, err
 	}
-	if s.eventBuf < 1 {
-		s.eventBuf = 1
-	}
-	s.events = make(chan Event, s.eventBuf)
-	return s
+	return &Supervisor{
+		name:       name,
+		path:       name,
+		cfg:        cfg,
+		runStarted: make(chan struct{}),
+		events:     make(chan Event, cfg.EventBuffer),
+	}, nil
 }
 
 // Name returns the supervisor name.
@@ -170,10 +114,11 @@ func (s *Supervisor) Name() string { return s.name }
 // Add registers a child specification. Called before [Run] it appends to the
 // initial set (do this from a single goroutine during setup). Called after Run
 // has started it registers the child live through the command mailbox and
-// spawns it immediately. A Spec with a nil Start is rejected.
+// spawns it immediately. An invalid Spec is rejected with an error wrapping
+// [ErrInvalidSpec].
 func (s *Supervisor) Add(spec Spec) error {
-	if spec.Start == nil {
-		return errors.New("supervise: Add with nil Spec.Start")
+	if err := spec.validate(); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	if !s.started {
@@ -184,7 +129,7 @@ func (s *Supervisor) Add(spec Spec) error {
 	s.mu.Unlock()
 	// Live: route through the mailbox so the loop owns the mutation.
 	reply := make(chan error, 1)
-	return s.deliver(addCommand{spec: spec, reply: reply}, reply)
+	return s.deliver(context.Background(), addCommand{spec: spec, reply: reply}, reply)
 }
 
 // AddSupervisor registers a child supervisor as a supervised subtree with
@@ -196,32 +141,39 @@ func (s *Supervisor) AddSupervisor(child *Supervisor, r Restart) error {
 }
 
 // Stop cancels the named child and prevents it from restarting. It waits for
-// the loop to accept the request (not for the child to exit). It returns an
-// error if no active child has that name, or [ErrShutdown] if the supervisor is
-// stopping. Stop is only meaningful after [Run] has started.
-func (s *Supervisor) Stop(name string) error {
+// the loop to accept the request (not for the child to exit) and gives up when
+// ctx is done. It returns an error if no active child has that name, or
+// [ErrShutdown] if the supervisor is stopping. Stop is only meaningful after
+// [Supervisor.Run] has started.
+func (s *Supervisor) Stop(ctx context.Context, name string) error {
 	reply := make(chan error, 1)
-	return s.deliver(stopCommand{name: name, reply: reply}, reply)
+	return s.deliver(ctx, stopCommand{name: name, reply: reply}, reply)
 }
 
 // deliver sends a command to the run loop and waits for its reply, aborting if
-// the supervisor stops first.
-func (s *Supervisor) deliver(c command, reply chan error) error {
+// ctx is done or the supervisor stops first.
+func (s *Supervisor) deliver(ctx context.Context, c command, reply chan error) error {
 	select {
 	case <-s.runStarted:
 	case <-s.done:
 		return ErrShutdown
+	case <-ctx.Done():
+		return context.Cause(ctx)
 	}
 	select {
 	case s.cmdCh <- c:
 	case <-s.done:
 		return ErrShutdown
+	case <-ctx.Done():
+		return context.Cause(ctx)
 	}
 	select {
 	case err := <-reply:
 		return err
 	case <-s.done:
 		return ErrShutdown
+	case <-ctx.Done():
+		return context.Cause(ctx)
 	}
 }
 
@@ -231,8 +183,8 @@ func (s *Supervisor) deliver(c command, reply chan error) error {
 func (s *Supervisor) createChild(spec Spec) *child {
 	s.nextID++
 	c := &child{id: s.nextID, spec: spec}
-	if s.intensity.enabled() {
-		c.restarts = ring.New[time.Time](s.intensity.MaxRestarts)
+	if s.cfg.Intensity.enabled() {
+		c.restarts = ring.New[time.Time](s.cfg.Intensity.MaxRestarts)
 	}
 	s.children[c.id] = c
 	s.order = append(s.order, c.id)
@@ -345,13 +297,13 @@ func (s *Supervisor) handleExit(m exitMsg) {
 	}
 
 	// Intensity check before scheduling the restart.
-	if s.intensity.enabled() {
+	if s.cfg.Intensity.enabled() {
 		if c.restarts.Full() {
-			if oldest, ok := c.restarts.Oldest(); ok && s.now().Sub(oldest) < s.intensity.Window {
+			if oldest, ok := c.restarts.Oldest(); ok && s.now().Sub(oldest) < s.cfg.Intensity.Window {
 				s.failure = &IntensityError{
 					Child:    c.spec.Name,
-					Restarts: s.intensity.MaxRestarts,
-					Window:   s.intensity.Window,
+					Restarts: s.cfg.Intensity.MaxRestarts,
+					Window:   s.cfg.Intensity.Window,
 				}
 				s.emit(Event{Kind: EventIntensity, Tree: s.path, Child: c.spec.Name, At: s.now(), Err: s.failure})
 				c.state = stDone
@@ -363,6 +315,7 @@ func (s *Supervisor) handleExit(m exitMsg) {
 		c.restarts.Push(s.now())
 	}
 
+	s.restarts.Add(1)
 	s.beginRestart(c, m.err)
 }
 
@@ -407,7 +360,7 @@ func (s *Supervisor) affectedIDs(c *child) []childID {
 	restartable := func(x *child) bool {
 		return x.spec.Restart != Temporary && x.state != stDone && x.state != stAbandoned
 	}
-	switch s.strategy {
+	switch s.cfg.Strategy {
 	case OneForAll:
 		ids := make([]childID, 0, len(s.order))
 		for _, id := range s.order {
@@ -612,17 +565,17 @@ func (s *Supervisor) rearm() {
 }
 
 func (s *Supervisor) backoffFor(c *child) Backoff {
-	if c.spec.Backoff.Base > 0 || c.spec.Backoff.Cap > 0 {
+	if c.spec.Backoff != (Backoff{}) {
 		return c.spec.Backoff
 	}
-	return s.defBackoff
+	return s.cfg.DefaultBackoff
 }
 
 func (s *Supervisor) graceFor(c *child) time.Duration {
 	if c.spec.Shutdown > 0 {
 		return c.spec.Shutdown
 	}
-	return s.defShutdown
+	return s.cfg.DefaultShutdown
 }
 
 func (s *Supervisor) now() time.Time { return time.Now() }

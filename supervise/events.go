@@ -4,7 +4,6 @@ package supervise
 
 import (
 	"context"
-	"iter"
 	"log/slog"
 	"time"
 )
@@ -56,9 +55,8 @@ func (k EventKind) String() string {
 	}
 }
 
-// Event is a supervision lifecycle fact. Events are logged through the
-// supervisor's slog.Logger; a pull-based [Supervisor.Events] stream is added in
-// a later slice.
+// Event is a supervision lifecycle fact. Events are logged through
+// [Config.Logger] and published on [Supervisor.Events].
 type Event struct {
 	Kind  EventKind
 	Tree  string        // supervisor path, e.g. "root/net"
@@ -68,27 +66,29 @@ type Event struct {
 	Extra time.Duration // elapsed/backoff, event-specific
 }
 
-// Events returns a pull-based stream of supervision lifecycle events, suitable
-// for a management/telemetry consumer. It ranges until the supervisor stops
-// (its Run returns) or the caller breaks. The stream is bounded and lossy: if
-// the consumer falls behind, events are dropped rather than blocking the
-// supervisor loop, and the drop count is available via [Supervisor.DroppedEvents].
+// Events returns the stream of supervision lifecycle events for a management
+// or telemetry consumer. The channel is closed when Run returns. It is bounded
+// and lossy: if the consumer falls behind, events are dropped rather than
+// blocking the supervisor loop, and [Stats.EventsDropped] counts them.
 //
-// A single consumer is supported; events are delivered to whichever range is
-// active. Call it from a dedicated goroutine, typically after Run has started.
-func (s *Supervisor) Events() iter.Seq[Event] {
-	return func(yield func(Event) bool) {
-		for e := range s.events {
-			if !yield(e) {
-				return
-			}
-		}
-	}
+// A single consumer is supported; events go to whichever receiver is active.
+func (s *Supervisor) Events() <-chan Event { return s.events }
+
+// Stats is a point-in-time count of supervisor activity.
+type Stats struct {
+	// Restarts is the number of restarts the supervisor decided on. A group
+	// restart under OneForAll or RestForOne counts once.
+	Restarts uint64
+	// EventsDropped is the number of events dropped because the Events buffer
+	// was full.
+	EventsDropped uint64
 }
 
-// DroppedEvents returns the number of lifecycle events dropped because the
-// [Supervisor.Events] buffer was full.
-func (s *Supervisor) DroppedEvents() uint64 { return s.droppedEvents.Load() }
+// Stats returns the supervisor's counters. It is safe to call from any
+// goroutine, including after Run returned.
+func (s *Supervisor) Stats() Stats {
+	return Stats{Restarts: s.restarts.Load(), EventsDropped: s.droppedEvents.Load()}
+}
 
 // emit publishes an event to the bounded stream (non-blocking; drops with a
 // counter on overflow) and logs it through the supervisor's logger at a
@@ -100,7 +100,7 @@ func (s *Supervisor) emit(e Event) {
 		s.droppedEvents.Add(1)
 	}
 
-	if s.log == nil {
+	if s.cfg.Logger == nil {
 		return
 	}
 	attrs := []slog.Attr{
@@ -121,5 +121,5 @@ func (s *Supervisor) emit(e Event) {
 	case EventRestarting, EventLateReap:
 		level = slog.LevelWarn
 	}
-	s.log.LogAttrs(context.Background(), level, "supervise", attrs...)
+	s.cfg.Logger.LogAttrs(context.Background(), level, "supervise", attrs...)
 }
