@@ -53,9 +53,10 @@ func (e *GoexitError) Error() string {
 	return fmt.Sprintf("supervise: child %q exited via runtime.Goexit", e.Child)
 }
 
-// AbandonedError reports that a child did not honor cancellation within its
-// shutdown grace period. The goroutine is still accounted for (a later exit is
-// reaped and logged) but the supervisor stopped waiting for it.
+// AbandonedError reports that a child did not honor cancellation. As the cause
+// of a failed supervisor it means the child's slot was held for its whole hold
+// limit, so Elapsed is the grace plus the hold. A supervisor failing this way
+// is not restarted by its parent: the failure propagates to the root.
 type AbandonedError struct {
 	Child   string
 	Elapsed time.Duration

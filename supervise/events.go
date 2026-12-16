@@ -24,13 +24,17 @@ const (
 	// restart (Temporary, or Transient clean return).
 	EventStopped
 	// EventAbandoned is emitted when a child ignores cancellation past its
-	// grace period.
+	// grace period, before its [AbandonPolicy] applies.
 	EventAbandoned
 	// EventLateReap is emitted when an abandoned child eventually exits.
 	EventLateReap
 	// EventIntensity is emitted when a child exceeds the restart-intensity
 	// window and the supervisor fails.
 	EventIntensity
+	// EventHoldExpired is emitted when a held child outlives its hold limit
+	// and the supervisor fails with an *AbandonedError. A watchdog treats it as
+	// the signal to stop feeding and let the system reset.
+	EventHoldExpired
 )
 
 // String returns the event kind name.
@@ -50,6 +54,8 @@ func (k EventKind) String() string {
 		return "late_reap"
 	case EventIntensity:
 		return "intensity"
+	case EventHoldExpired:
+		return "hold_expired"
 	default:
 		return "unknown"
 	}
@@ -142,7 +148,7 @@ func logEvent(l *slog.Logger, e Event) {
 	}
 	level := slog.LevelInfo
 	switch e.Kind {
-	case EventAbandoned, EventIntensity:
+	case EventAbandoned, EventIntensity, EventHoldExpired:
 		level = slog.LevelError
 	case EventRestarting, EventLateReap:
 		level = slog.LevelWarn

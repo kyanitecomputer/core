@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // ErrStarted is returned by Run when the supervisor is already running or, for
@@ -234,4 +235,19 @@ func send[R any](ctx context.Context, l *loop, c command, reply <-chan R) (R, er
 	case <-ctx.Done():
 		return zero, context.Cause(ctx)
 	}
+}
+
+// shutdownBound is the longest Run can take to return after cancellation.
+func (s *Supervisor) shutdownBound() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	bound := s.cfg.DefaultShutdown
+	for _, spec := range s.specs {
+		grace := spec.Shutdown
+		if spec.sub != nil {
+			grace = max(grace, spec.sub.shutdownBound())
+		}
+		bound = max(bound, grace)
+	}
+	return bound
 }

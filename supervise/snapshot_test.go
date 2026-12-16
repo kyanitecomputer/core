@@ -17,7 +17,7 @@ func TestSnapshotBeforeRun(t *testing.T) {
 	s := newNamedSupervisor(t, "root", func(c *Config) { c.Strategy = OneForAll })
 	mustAdd(t, s,
 		Spec{Name: "console", Start: blockUntilDone, Restart: Permanent},
-		Spec{Name: "boot", Start: blockUntilDone, Restart: Temporary, Critical: true},
+		Spec{Name: "boot", Start: blockUntilDone, Restart: Temporary},
 	)
 	if err := s.AddSupervisor(sub, Transient); err != nil {
 		t.Fatal(err)
@@ -28,21 +28,20 @@ func TestSnapshotBeforeRun(t *testing.T) {
 		t.Fatalf("tree header = %+v", got)
 	}
 	want := []struct {
-		name     string
-		restart  Restart
-		critical bool
-		sub      bool
+		name    string
+		restart Restart
+		sub     bool
 	}{
-		{"console", Permanent, false, false},
-		{"boot", Temporary, true, false},
-		{"net", Transient, false, true},
+		{"console", Permanent, false},
+		{"boot", Temporary, false},
+		{"net", Transient, true},
 	}
 	if len(got.Children) != len(want) {
 		t.Fatalf("%d children, want %d", len(got.Children), len(want))
 	}
 	for i, w := range want {
 		c := got.Children[i]
-		if c.Name != w.name || c.Restart != w.restart || c.Critical != w.critical || (c.Sub != nil) != w.sub {
+		if c.Name != w.name || c.Restart != w.restart || (c.Sub != nil) != w.sub {
 			t.Errorf("child %d = %+v, want %+v", i, c, w)
 		}
 		if c.State != StateIdle || c.Starts != 0 {

@@ -223,34 +223,43 @@ func TestIntensity(t *testing.T) {
 }
 
 func TestAbandonmentAtShutdown(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		release := make(chan struct{})
-		s := newTestSupervisor(t, func(c *Config) { c.DefaultShutdown = 20 * time.Millisecond })
-		mustAdd(t, s, Spec{Name: "stubborn", Start: func(context.Context) error {
-			<-release // ignores ctx
-			return nil
-		}})
-		events := collectEvents(s)
-		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(s, ctx)
-		synctest.Wait()
+	for _, policy := range []AbandonPolicy{Hold, Replace} {
+		t.Run(policy.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				s := newTestSupervisor(t, func(c *Config) { c.DefaultShutdown = 20 * time.Millisecond })
+				mustAdd(t, s, Spec{Name: "stubborn", OnAbandon: policy, Start: func(context.Context) error {
+					<-release // ignores ctx
+					return nil
+				}})
+				events := collectEvents(s)
+				ctx, cancel := context.WithCancel(context.Background())
+				errc := runAsync(s, ctx)
+				synctest.Wait()
 
-		start := time.Now()
-		cancel()
-		if err := <-errc; !errors.Is(err, context.Canceled) {
-			t.Fatalf("Run = %v, want context.Canceled", err)
-		}
-		if elapsed := time.Since(start); elapsed != 20*time.Millisecond {
-			t.Errorf("Run returned after %s, want the 20ms grace", elapsed)
-		}
-		close(release)
-		synctest.Wait()
+				start := time.Now()
+				cancel()
+				if err := <-errc; !errors.Is(err, context.Canceled) {
+					t.Fatalf("Run = %v, want context.Canceled", err)
+				}
+				if elapsed := time.Since(start); elapsed != 20*time.Millisecond {
+					t.Errorf("Run returned after %s, want the 20ms grace", elapsed)
+				}
+				if got := s.Stats().Live; got != 1 {
+					t.Errorf("Live after Run = %d, want the 1 straggler", got)
+				}
+				close(release)
+				synctest.Wait()
 
-		got := events()
-		if countKind(got, EventAbandoned) != 1 {
-			t.Errorf("events = %v, want one EventAbandoned", eventKinds(got, "stubborn"))
-		}
-	})
+				if got := events(); countKind(got, EventAbandoned) != 1 {
+					t.Errorf("events = %v, want one abandoned", eventKinds(got, "stubborn"))
+				}
+				if s.Stats().Live != 0 {
+					t.Errorf("Live after the straggler exited = %d, want 0", s.Stats().Live)
+				}
+			})
+		})
+	}
 }
 
 func TestStop(t *testing.T) {

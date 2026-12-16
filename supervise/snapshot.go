@@ -21,7 +21,8 @@ const (
 	// StateQuiesced: exited as part of a group restart, waiting for the rest
 	// of the affected set.
 	StateQuiesced
-	// StateAbandoned: ignored cancellation past its grace period.
+	// StateAbandoned: ignored cancellation past its grace period. Its
+	// goroutine may still run; the slot is held or given up.
 	StateAbandoned
 	// StateDone: terminal; it will not be restarted.
 	StateDone
@@ -59,7 +60,7 @@ func stateOf(c childState) State {
 		return StateStopping
 	case stQuiesced:
 		return StateQuiesced
-	case stAbandoned:
+	case stHeld, stAbandoned:
 		return StateAbandoned
 	case stDone:
 		return StateDone
@@ -76,8 +77,6 @@ type ChildInfo struct {
 	State State
 	// Restart is the child's restart policy.
 	Restart Restart
-	// Critical reports whether abandoning the child fails the supervisor.
-	Critical bool
 	// Starts is the number of times the child has been started. Starts-1 is
 	// the number of restarts.
 	Starts uint64
@@ -147,7 +146,7 @@ func (s *Supervisor) snapshot() Tree {
 func (s *Supervisor) idleTree() Tree {
 	t := Tree{Name: s.name, Strategy: s.cfg.Strategy, Children: make([]ChildInfo, len(s.specs))}
 	for i, sp := range s.specs {
-		t.Children[i] = ChildInfo{Name: sp.Name, Restart: sp.Restart, Critical: sp.Critical, sub: sp.sub}
+		t.Children[i] = ChildInfo{Name: sp.Name, Restart: sp.Restart, sub: sp.sub}
 	}
 	return t
 }
@@ -158,12 +157,11 @@ func (l *loop) tree(running bool) Tree {
 	for _, id := range l.order {
 		c := l.children[id]
 		t.Children = append(t.Children, ChildInfo{
-			Name:     c.spec.Name,
-			State:    stateOf(c.state),
-			Restart:  c.spec.Restart,
-			Critical: c.spec.Critical,
-			Starts:   c.starts,
-			sub:      c.spec.sub,
+			Name:    c.spec.Name,
+			State:   stateOf(c.state),
+			Restart: c.spec.Restart,
+			Starts:  c.starts,
+			sub:     c.spec.sub,
 		})
 	}
 	return t
