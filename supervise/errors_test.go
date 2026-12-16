@@ -43,6 +43,6 @@ func TestErrorUnwrap(t *testing.T) {
 func nilMapPanic() (v any) {
 	defer func() { v = recover() }()
 	var m map[int]int
-	m[0] = 0
+	m[0] = 0 //nolint:govet,staticcheck // the nil write is the panic under test
 	return nil
 }

@@ -122,7 +122,7 @@ func scripted(runs *atomic.Int64, script ...exitKind) func(context.Context) erro
 		case exitPanic:
 			panic("kaboom")
 		case exitPanicNil:
-			panic(nil)
+			panic(nil) //nolint:govet // a nil panic value is the case under test
 		case exitGoexit:
 			runtime.Goexit()
 		case exitDeferPanic:
