@@ -10,21 +10,23 @@ import "context"
 type State uint8
 
 const (
-	// StateIdle: registered, not yet started (the supervisor is not running).
+	// StateIdle means the child is registered but not yet started (the
+	// supervisor is not running).
 	StateIdle State = iota
-	// StateRunning: the child's goroutine is executing Start.
+	// StateRunning means the child's goroutine is executing Start.
 	StateRunning
-	// StateBackoff: exited and waiting to be restarted.
+	// StateBackoff means the child exited and waits to be restarted.
 	StateBackoff
-	// StateStopping: cancelled, within its shutdown grace period.
+	// StateStopping means the child was cancelled and is within its
+	// shutdown grace period.
 	StateStopping
-	// StateQuiesced: exited as part of a group restart, waiting for the rest
-	// of the affected set.
+	// StateQuiesced means the child exited as part of a group restart and
+	// waits for the rest of the affected set.
 	StateQuiesced
-	// StateAbandoned: ignored cancellation past its grace period. Its
-	// goroutine may still run; the slot is held or given up.
+	// StateAbandoned means the child ignored cancellation past its grace
+	// period. Its goroutine may still run; the slot is held or given up.
 	StateAbandoned
-	// StateDone: terminal; it will not be restarted.
+	// StateDone means the child is finished and will not be restarted.
 	StateDone
 )
 
