@@ -103,6 +103,8 @@ const (
 	exitPanic
 	exitPanicNil
 	exitGoexit
+	exitDeferPanic  // panics, and a deferred call panics again
+	exitGoexitPanic // calls Goexit, and a deferred call panics
 )
 
 // scripted returns a Start that ends as script says, one entry per run, and
@@ -122,6 +124,12 @@ func scripted(runs *atomic.Int64, script ...exitKind) func(context.Context) erro
 		case exitPanicNil:
 			panic(nil)
 		case exitGoexit:
+			runtime.Goexit()
+		case exitDeferPanic:
+			defer func() { panic("second") }()
+			panic("first")
+		case exitGoexitPanic:
+			defer func() { panic("late") }()
 			runtime.Goexit()
 		}
 		return nil

@@ -86,18 +86,21 @@ func (c childState) String() string {
 // child is the supervisor's mutable record for one supervised unit. All fields
 // are read and written only by the supervisor loop goroutine.
 type child struct {
-	id          childID
-	spec        Spec
-	state       childState
-	incarnation uint64 // bumped on each (re)spawn; stale exits are ignored
+	id     childID
+	spec   Spec
+	state  childState
+	gen    uint64 // identifies the current incarnation; exits of others are stale
+	starts uint64 // number of times the child was started
 
 	cancel context.CancelCauseFunc // cancels the current incarnation
 
-	backoff  time.Duration         // last backoff delay (for decorrelated jitter)
-	restarts *ring.Ring[time.Time] // restart timestamps for intensity
+	backoff   time.Duration         // last backoff delay (for decorrelated jitter)
+	startedAt time.Time             // when the current incarnation started
+	restarts  *ring.Ring[time.Time] // restart timestamps for intensity
 
-	dueAt      time.Time // respawn deadline when stBackoff (0 otherwise)
-	graceUntil time.Time // abandonment deadline when stStopping (0 otherwise)
+	// deadline is when the current state expires: the respawn time in
+	// stBackoff, the end of the grace period in stStopping.
+	deadline time.Time
 
 	stopRequested  bool // Stop was called: do not restart on exit
 	restartPending bool // part of an in-progress group restart

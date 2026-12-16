@@ -59,7 +59,7 @@ func (k EventKind) String() string {
 // [Config.Logger] and published on [Supervisor.Events].
 type Event struct {
 	Kind  EventKind
-	Tree  string        // supervisor path, e.g. "root/net"
+	Tree  string        // supervisor path, e.g. "cairn/net"
 	Child string        // child name
 	Err   error         // non-nil for failure/exit events
 	At    time.Time     // event time
@@ -67,16 +67,22 @@ type Event struct {
 }
 
 // Events returns the stream of supervision lifecycle events for a management
-// or telemetry consumer. The channel is closed when Run returns. It is bounded
-// and lossy: if the consumer falls behind, events are dropped rather than
-// blocking the supervisor loop, and [Stats.EventsDropped] counts them.
+// or telemetry consumer. It covers the whole tree the supervisor belongs to and
+// closes when the root's Run returns. It is bounded and lossy: if the consumer
+// falls behind, events are dropped rather than blocking the supervisor loop,
+// and [Stats.EventsDropped] counts them.
 //
-// A single consumer is supported; events go to whichever receiver is active.
-func (s *Supervisor) Events() <-chan Event { return s.events }
+// A single consumer is supported. When [Config.Logger] is set the supervisor
+// consumes the stream itself, so nothing else should receive from it.
+func (s *Supervisor) Events() <-chan Event { return s.shared.events }
 
-// Stats is a point-in-time count of supervisor activity.
+// Stats is a point-in-time count of supervisor activity for the whole tree.
 type Stats struct {
-	// Restarts is the number of restarts the supervisor decided on. A group
+	// Live is the number of goroutines supervise started that have not
+	// returned yet: running children, abandoned ones and futures. After the
+	// root's Run returned it is the exact number of stragglers.
+	Live int64
+	// Restarts is the number of restarts the supervisors decided on. A group
 	// restart under OneForAll or RestForOne counts once.
 	Restarts uint64
 	// EventsDropped is the number of events dropped because the Events buffer
@@ -84,25 +90,45 @@ type Stats struct {
 	EventsDropped uint64
 }
 
-// Stats returns the supervisor's counters. It is safe to call from any
-// goroutine, including after Run returned.
+// Stats returns the tree's counters. It is safe to call from any goroutine,
+// including after Run returned.
 func (s *Supervisor) Stats() Stats {
-	return Stats{Restarts: s.restarts.Load(), EventsDropped: s.droppedEvents.Load()}
+	sh := s.shared
+	return Stats{Live: sh.live.Load(), Restarts: sh.restarts.Load(), EventsDropped: sh.dropped.Load()}
 }
 
-// emit publishes an event to the bounded stream (non-blocking; drops with a
-// counter on overflow) and logs it through the supervisor's logger at a
-// severity matching its kind.
-func (s *Supervisor) emit(e Event) {
+// emit publishes an event without ever blocking: a full buffer drops it and
+// counts the drop.
+func (l *loop) emit(e Event) {
+	e.Tree = l.path
+	e.At = time.Now()
 	select {
-	case s.events <- e:
+	case l.sh.events <- e:
 	default:
-		s.droppedEvents.Add(1)
+		l.sh.dropped.Add(1)
 	}
+}
 
-	if s.cfg.Logger == nil {
-		return
+// startLogger makes the root supervisor log events from a guarded goroutine of
+// its own, so a slow or panicking handler can never stall a loop. The returned
+// channel closes when that goroutine has drained the stream; it is nil when
+// there is nothing to log.
+func (l *loop) startLogger() <-chan struct{} {
+	sh := l.sh
+	if sh.owner != l.sup || sh.logger == nil {
+		return nil
 	}
+	done := make(chan struct{})
+	sh.guard(context.Background(), "events", l.path+"/events", false, func(context.Context) error {
+		for e := range sh.events {
+			logEvent(sh.logger, e)
+		}
+		return nil
+	}, func(error) { close(done) })
+	return done
+}
+
+func logEvent(l *slog.Logger, e Event) {
 	attrs := []slog.Attr{
 		slog.String("event", e.Kind.String()),
 		slog.String("tree", e.Tree),
@@ -121,5 +147,5 @@ func (s *Supervisor) emit(e Event) {
 	case EventRestarting, EventLateReap:
 		level = slog.LevelWarn
 	}
-	s.cfg.Logger.LogAttrs(context.Background(), level, "supervise", attrs...)
+	l.LogAttrs(context.Background(), level, "supervise", attrs...)
 }

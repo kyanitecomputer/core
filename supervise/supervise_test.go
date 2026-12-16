@@ -6,11 +6,17 @@ package supervise
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"runtime"
+	"runtime/pprof"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"src.kyanite.computer/core/telemetry/keys"
 )
 
 // settle is how long, in fake time, the tests wait for restarts to play out.
@@ -38,6 +44,10 @@ func TestRestartPolicy(t *testing.T) {
 		{name: "temporary runs once after an error", restart: Temporary, script: []exitKind{exitError},
 			wantRuns: 1, wantErrs: []string{"error"}, finishes: true},
 		{name: "temporary runs once after a panic", restart: Temporary, script: []exitKind{exitPanic},
+			wantRuns: 1, wantErrs: []string{"panic"}, finishes: true},
+		{name: "a panic in a deferred call replaces the first", restart: Temporary, script: []exitKind{exitDeferPanic},
+			wantRuns: 1, wantErrs: []string{"panic"}, finishes: true},
+		{name: "a panic after Goexit is a panic", restart: Temporary, script: []exitKind{exitGoexitPanic},
 			wantRuns: 1, wantErrs: []string{"panic"}, finishes: true},
 	}
 	for _, tt := range tests {
@@ -88,11 +98,8 @@ func TestRestartPolicy(t *testing.T) {
 }
 
 func errKind(err error) string {
-	if pe, ok := errors.AsType[*PanicError](err); ok {
-		if _, nilPanic := pe.Value.(*runtime.PanicNilError); nilPanic || pe.Value == "kaboom" {
-			return "panic"
-		}
-		return "panic?"
+	if _, ok := errors.AsType[*PanicError](err); ok {
+		return "panic"
 	}
 	switch {
 	case err == nil:
@@ -377,4 +384,317 @@ func TestNoLeaks(t *testing.T) {
 	})
 	runtime.GC()
 	AssertNoLeaks(t)
+}
+
+func TestPanicValues(t *testing.T) {
+	tests := []struct {
+		name string
+		kind exitKind
+		want func(any) bool
+	}{
+		{"panic value is kept", exitPanic, func(v any) bool { return v == "kaboom" }},
+		{"panic(nil) arrives as PanicNilError", exitPanicNil, func(v any) bool { _, ok := v.(*runtime.PanicNilError); return ok }},
+		{"the last panic wins", exitDeferPanic, func(v any) bool { return v == "second" }},
+		{"a panic after Goexit is reported", exitGoexitPanic, func(v any) bool { return v == "late" }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var runs atomic.Int64
+				s := newTestSupervisor(t)
+				mustAdd(t, s, Spec{Name: "c", Restart: Temporary, Start: scripted(&runs, tt.kind)})
+				events := collectEvents(s)
+				if err := s.Run(context.Background()); err != nil {
+					t.Fatalf("Run = %v", err)
+				}
+				for _, e := range events() {
+					if e.Kind != EventExited {
+						continue
+					}
+					pe, ok := errors.AsType[*PanicError](e.Err)
+					if !ok || !tt.want(pe.Value) || len(pe.Stack) == 0 {
+						t.Fatalf("exit error = %#v, want a *PanicError matching the case with a stack", e.Err)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestCancelCause(t *testing.T) {
+	tests := []struct {
+		name    string
+		mods    []func(*Config)
+		trigger func(t *testing.T, s *Supervisor, cancel context.CancelFunc)
+		want    func(error) bool
+	}{
+		{name: "parent cancellation", trigger: func(_ *testing.T, _ *Supervisor, cancel context.CancelFunc) { cancel() },
+			want: func(err error) bool { return errors.Is(err, ErrShutdown) }},
+		{name: "stop", trigger: func(t *testing.T, s *Supervisor, _ context.CancelFunc) {
+			if err := s.Stop(context.Background(), "victim"); err != nil {
+				t.Fatal(err)
+			}
+		}, want: func(err error) bool { return errors.Is(err, ErrStopped) }},
+		{name: "sibling failure", mods: []func(*Config){func(c *Config) { c.Strategy = OneForAll }},
+			trigger: func(*testing.T, *Supervisor, context.CancelFunc) {},
+			want: func(err error) bool {
+				sf, ok := errors.AsType[*SiblingFailure](err)
+				return ok && sf.Sibling == "trigger" && errors.Is(err, errBoom)
+			}},
+		{name: "intensity failure", mods: []func(*Config){func(c *Config) { c.Intensity = Intensity{MaxRestarts: 1, Window: time.Minute} }},
+			trigger: func(*testing.T, *Supervisor, context.CancelFunc) {},
+			want:    func(err error) bool { _, ok := errors.AsType[*IntensityError](err); return ok }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var cause atomic.Value
+				var fails atomic.Int64
+				s := newTestSupervisor(t, tt.mods...)
+				mustAdd(t, s,
+					Spec{Name: "victim", Start: func(ctx context.Context) error {
+						<-ctx.Done()
+						cause.CompareAndSwap(nil, errBox{context.Cause(ctx)})
+						return nil
+					}},
+					Spec{Name: "trigger", Start: func(ctx context.Context) error {
+						if len(tt.mods) == 0 {
+							return blockUntilDone(ctx)
+						}
+						if fails.Add(1) == 1 || tt.name == "intensity failure" {
+							return errBoom
+						}
+						return blockUntilDone(ctx)
+					}},
+				)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				errc := runAsync(s, ctx)
+				synctest.Wait()
+				tt.trigger(t, s, cancel)
+				synctest.Sleep(settle)
+				cancel()
+				<-errc
+				got, _ := cause.Load().(errBox)
+				if !tt.want(got.err) {
+					t.Fatalf("victim cancel cause = %v", got.err)
+				}
+			})
+		})
+	}
+}
+
+// errBox lets atomic.Value hold errors of different concrete types.
+type errBox struct{ err error }
+
+func TestLabels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		got := make(chan string, 1)
+		leaf := newNamedSupervisor(t, "net")
+		mustAdd(t, leaf, Spec{Name: "dhcp", Restart: Temporary, Start: func(ctx context.Context) error {
+			path, _ := pprof.Label(ctx, keys.SupervisePath)
+			got <- path
+			return nil
+		}})
+		root := newNamedSupervisor(t, "cairn")
+		if err := root.AddSupervisor(leaf, Permanent); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := runAsync(root, ctx)
+		synctest.Wait()
+		cancel()
+		<-errc
+		if path := <-got; path != "cairn/net/dhcp" {
+			t.Fatalf("label = %q, want cairn/net/dhcp", path)
+		}
+	})
+}
+
+func TestStatsLive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		s := newTestSupervisor(t, func(c *Config) { c.DefaultShutdown = time.Second })
+		mustAdd(t, s,
+			Spec{Name: "coop", Start: blockUntilDone},
+			Spec{Name: "stubborn", Start: func(context.Context) error { <-release; return nil }},
+		)
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := runAsync(s, ctx)
+		synctest.Wait()
+		if got := s.Stats().Live; got != 2 {
+			t.Errorf("Live while running = %d, want 2", got)
+		}
+		cancel()
+		<-errc
+		if got := s.Stats().Live; got != 1 {
+			t.Errorf("Live after Run = %d, want the 1 straggler", got)
+		}
+		close(release)
+		synctest.Wait()
+		if got := s.Stats().Live; got != 0 {
+			t.Errorf("Live after the straggler exited = %d, want 0", got)
+		}
+	})
+}
+
+func TestRunTwice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSupervisor(t)
+		mustAdd(t, s, Spec{Name: "c", Start: blockUntilDone})
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := runAsync(s, ctx)
+		synctest.Wait()
+		if err := s.Run(context.Background()); !errors.Is(err, ErrStarted) {
+			t.Errorf("Run while running = %v, want ErrStarted", err)
+		}
+		cancel()
+		<-errc
+		if err := s.Run(context.Background()); !errors.Is(err, ErrStarted) {
+			t.Errorf("Run of a finished root = %v, want ErrStarted", err)
+		}
+	})
+}
+
+func TestNestedRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var leafRuns atomic.Int64
+		sub := newNamedSupervisor(t, "sub", func(c *Config) { c.Intensity = Intensity{MaxRestarts: 1, Window: time.Hour} })
+		mustAdd(t, sub, Spec{Name: "leaf", Start: scripted(&leafRuns, exitError, exitError)})
+		root := newNamedSupervisor(t, "root")
+		if err := root.AddSupervisor(sub, Permanent); err != nil {
+			t.Fatal(err)
+		}
+		events := collectEvents(root)
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := runAsync(root, ctx)
+		synctest.Sleep(settle)
+		cancel()
+		if err := <-errc; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v", err)
+		}
+
+		// The first sub run fails its leaf twice and exceeds its intensity; the
+		// root starts sub again and the leaf then stays up.
+		if got := leafRuns.Load(); got != 3 {
+			t.Errorf("leaf ran %d times, want 3", got)
+		}
+		got := events()
+		if n := countKind(got, EventIntensity); n != 1 {
+			t.Errorf("intensity events = %d, want 1", n)
+		}
+		for _, e := range got {
+			if e.Kind == EventIntensity && e.Tree != "root/sub" {
+				t.Errorf("intensity event from %q, want root/sub", e.Tree)
+			}
+		}
+		if got := eventKinds(got, "sub"); !slices.Contains(got, EventRestarting) {
+			t.Errorf("root never restarted sub: %v", got)
+		}
+	})
+}
+
+func TestLogger(t *testing.T) {
+	t.Run("a blocked handler does not stall the loop", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := &gateHandler{gate: make(chan struct{})}
+			var runs atomic.Int64
+			s := newTestSupervisor(t, func(c *Config) { c.Logger = slog.New(h); c.EventBuffer = 2 })
+			mustAdd(t, s, Spec{Name: "loop", Start: func(ctx context.Context) error {
+				if runs.Add(1) > 20 {
+					return blockUntilDone(ctx)
+				}
+				return errBoom
+			}})
+			ctx, cancel := context.WithCancel(context.Background())
+			errc := runAsync(s, ctx)
+			synctest.Sleep(settle)
+			if got := runs.Load(); got != 21 {
+				t.Errorf("runs = %d, want 21 while the handler is blocked", got)
+			}
+			if s.Stats().EventsDropped == 0 {
+				t.Error("no events dropped although the handler is blocked and the buffer is 2")
+			}
+			close(h.gate)
+			cancel()
+			<-errc
+			if h.count() == 0 {
+				t.Error("handler saw no events")
+			}
+		})
+	})
+
+	t.Run("a panicking handler is contained", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := newTestSupervisor(t, func(c *Config) { c.Logger = slog.New(panicHandler{}) })
+			mustAdd(t, s, Spec{Name: "once", Restart: Temporary, Start: func(context.Context) error { return nil }})
+			if err := s.Run(context.Background()); err != nil {
+				t.Fatalf("Run = %v", err)
+			}
+			synctest.Wait()
+			if got := s.Stats().Live; got != 0 {
+				t.Errorf("Live = %d, want the logger goroutine gone", got)
+			}
+		})
+	})
+}
+
+// gateHandler blocks every record until gate is closed.
+type gateHandler struct {
+	gate chan struct{}
+	mu   sync.Mutex
+	n    int
+}
+
+func (h *gateHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (h *gateHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
+func (h *gateHandler) WithGroup(string) slog.Handler            { return h }
+func (h *gateHandler) Handle(context.Context, slog.Record) error {
+	<-h.gate
+	h.mu.Lock()
+	h.n++
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *gateHandler) count() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.n
+}
+
+type panicHandler struct{}
+
+func (panicHandler) Enabled(context.Context, slog.Level) bool  { return true }
+func (h panicHandler) WithAttrs([]slog.Attr) slog.Handler      { return h }
+func (h panicHandler) WithGroup(string) slog.Handler           { return h }
+func (panicHandler) Handle(context.Context, slog.Record) error { panic("handler") }
+
+func TestLiveAddSurvivesRerun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var liveRuns atomic.Int64
+		var failures atomic.Int64
+		sub := newNamedSupervisor(t, "sub", func(c *Config) { c.Intensity = Intensity{MaxRestarts: 1, Window: time.Hour} })
+		mustAdd(t, sub, Spec{Name: "flaky", Start: func(ctx context.Context) error {
+			if failures.Add(1) <= 2 {
+				return errBoom
+			}
+			return blockUntilDone(ctx)
+		}})
+		root := newNamedSupervisor(t, "root")
+		if err := root.AddSupervisor(sub, Permanent); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := runAsync(root, ctx)
+		synctest.Wait()
+		// Added while sub runs, so only Add through the loop can record it.
+		mustAdd(t, sub, Spec{Name: "live", Start: func(ctx context.Context) error { liveRuns.Add(1); return blockUntilDone(ctx) }})
+		synctest.Sleep(settle)
+		cancel()
+		<-errc
+		if got := liveRuns.Load(); got < 2 {
+			t.Fatalf("live-added child ran %d times, want it started again with the restarted sub", got)
+		}
+	})
 }
