@@ -667,7 +667,7 @@ func (i *Instance[S, T, E]) guardsPassNoRecord(ctx context.Context, guards []Gua
 // (a candidate exists and its guards pass).
 func (i *Instance[S, T, E]) Permitted(ctx context.Context, ev E) iter.Seq[T] {
 	return func(yield func(T) bool) {
-		for t := 0; t < i.cfg.numTriggers; t++ {
+		for t := range i.cfg.numTriggers {
 			trig := T(t)
 			if i.CanFire(ctx, trig, ev) {
 				if !yield(trig) {
