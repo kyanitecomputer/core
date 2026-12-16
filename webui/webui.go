@@ -8,7 +8,7 @@
 // the mux with connecthttp.Mount and the auth/user RPCs are unary, so HTTP/1.1
 // is sufficient.
 //
-// TODO(lneto): migrate the HTTP serving layer from net/http to lneto-native
+// TODO(#27): migrate the HTTP serving layer from net/http to lneto-native
 // (httpraw) once the ConnectRPC-over-lneto path is hardened, so the whole
 // networking stack is lneto end to end.
 package webui
