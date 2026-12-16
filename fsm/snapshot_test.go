@@ -92,3 +92,30 @@ func TestRestoreUnknownState(t *testing.T) {
 		t.Fatalf("Restore out-of-range state err = %v, want ErrUnknownState", err)
 	}
 }
+
+func TestVersionIgnoresFunctions(t *testing.T) {
+	build := func(guard func(context.Context, ev) bool) *Config[state, trigger, ev] {
+		b := New[state, trigger, ev](closed)
+		g := Guard[ev]{Name: "g", Fn: guard}
+		b.State(closed).Permit(lockT, locked, g, g).Permit(openT, open)
+		b.State(open).Permit(closeT, closed)
+		b.State(locked)
+		cfg, err := b.Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		return cfg
+	}
+	always := func(context.Context, ev) bool { return true }
+	never := func(context.Context, ev) bool { return false }
+
+	a, b := build(always), build(never)
+	if a.version != b.version {
+		t.Fatalf("version differs with guard functions: %#x vs %#x", a.version, b.version)
+	}
+
+	// The same guard twice in one candidate is not a duplicate.
+	if err := a.Instance().Fire(context.Background(), lockT, ev{}); err != nil {
+		t.Fatalf("lock with always-true guards: %v", err)
+	}
+}

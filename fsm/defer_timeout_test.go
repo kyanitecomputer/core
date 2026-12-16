@@ -6,12 +6,9 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 )
-
-type fakeClock struct{ t time.Time }
-
-func (c *fakeClock) Now() time.Time { return c.t }
 
 // buildDefer: off defers activate and permits power->on; on permits
 // activate->active. A flat machine, so deferral is exercised independently of
@@ -103,77 +100,78 @@ func TestDeferOverflow(t *testing.T) {
 }
 
 func TestTimeoutFires(t *testing.T) {
-	base := time.Unix(1000, 0)
-	clk := &fakeClock{t: base}
-	var gotKind Kind
-	b := New[pstate, ptrig, pev](off, WithClock(clk))
-	b.State(off).Timeout(10*time.Second, power).Permit(power, on)
-	b.State(on).OnEntry(func(_ context.Context, tr Transition[pstate, ptrig], _ pev) error {
-		gotKind = tr.Kind
-		return nil
+	synctest.Test(t, func(t *testing.T) {
+		base := time.Now()
+		var gotKind Kind
+		b := New[pstate, ptrig, pev](off)
+		b.State(off).Timeout(10*time.Second, power).Permit(power, on)
+		b.State(on).OnEntry(func(_ context.Context, tr Transition[pstate, ptrig], _ pev) error {
+			gotKind = tr.Kind
+			return nil
+		})
+		cfg, err := b.Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		m := cfg.Instance()
+		ctx := context.Background()
+
+		dl, ok := m.NextDeadline()
+		if !ok || !dl.Equal(base.Add(10*time.Second)) {
+			t.Fatalf("NextDeadline = (%v, %v), want (%v, true)", dl, ok, base.Add(10*time.Second))
+		}
+
+		synctest.Sleep(5 * time.Second)
+		if err := m.Tick(ctx, time.Now()); err != nil {
+			t.Fatalf("early Tick: %v", err)
+		}
+		if m.State() != off {
+			t.Fatalf("state = %d, want off (deadline not reached)", m.State())
+		}
+
+		synctest.Sleep(5 * time.Second)
+		if err := m.Tick(ctx, time.Now()); err != nil {
+			t.Fatalf("Tick: %v", err)
+		}
+		if m.State() != on {
+			t.Fatalf("state = %d, want on", m.State())
+		}
+		if gotKind != Timeout {
+			t.Fatalf("entry transition kind = %s, want timeout", gotKind)
+		}
+		if got := m.Stats().Timeouts; got != 1 {
+			t.Fatalf("timeouts counter = %d, want 1", got)
+		}
+		if _, ok := m.NextDeadline(); ok {
+			t.Fatal("on has no timeout; NextDeadline should be false")
+		}
 	})
-	cfg, err := b.Build()
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	m := cfg.Instance()
-	ctx := context.Background()
-
-	dl, ok := m.NextDeadline()
-	if !ok || !dl.Equal(base.Add(10*time.Second)) {
-		t.Fatalf("NextDeadline = (%v, %v), want (%v, true)", dl, ok, base.Add(10*time.Second))
-	}
-
-	// Tick before the deadline is a no-op.
-	if err := m.Tick(ctx, base.Add(5*time.Second)); err != nil {
-		t.Fatalf("early Tick: %v", err)
-	}
-	if m.State() != off {
-		t.Fatalf("state = %d, want off (deadline not reached)", m.State())
-	}
-
-	// Tick at the deadline fires the timeout trigger with Kind Timeout.
-	if err := m.Tick(ctx, base.Add(10*time.Second)); err != nil {
-		t.Fatalf("Tick: %v", err)
-	}
-	if m.State() != on {
-		t.Fatalf("state = %d, want on", m.State())
-	}
-	if gotKind != Timeout {
-		t.Fatalf("entry transition kind = %s, want timeout", gotKind)
-	}
-	if got := m.Stats().Timeouts; got != 1 {
-		t.Fatalf("timeouts counter = %d, want 1", got)
-	}
-	if _, ok := m.NextDeadline(); ok {
-		t.Fatal("on has no timeout; NextDeadline should be false")
-	}
 }
 
 func TestTimeoutRearmsOnReentry(t *testing.T) {
-	base := time.Unix(2000, 0)
-	clk := &fakeClock{t: base}
-	b := New[pstate, ptrig, pev](off, WithClock(clk))
-	b.State(off).Timeout(10*time.Second, power).Permit(power, off) // self-transition
-	cfg, err := b.Build()
-	if err != nil {
-		t.Fatalf("Build: %v", err)
-	}
-	m := cfg.Instance()
+	synctest.Test(t, func(t *testing.T) {
+		base := time.Now()
+		b := New[pstate, ptrig, pev](off)
+		b.State(off).Timeout(10*time.Second, power).Permit(power, off) // self-transition
+		cfg, err := b.Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		m := cfg.Instance()
 
-	// Advance the clock to the deadline, as the owner would before ticking.
-	clk.t = base.Add(10 * time.Second)
-	if err := m.Tick(context.Background(), clk.Now()); err != nil {
-		t.Fatalf("Tick: %v", err)
-	}
-	// The self-transition re-arms the timeout relative to the (advanced) clock.
-	dl, ok := m.NextDeadline()
-	if !ok || !dl.Equal(base.Add(20*time.Second)) {
-		t.Fatalf("re-armed deadline = (%v, %v), want (%v, true)", dl, ok, base.Add(20*time.Second))
-	}
-	if got := m.Stats().Timeouts; got != 1 {
-		t.Fatalf("timeouts = %d, want 1", got)
-	}
+		synctest.Sleep(10 * time.Second)
+		if err := m.Tick(context.Background(), time.Now()); err != nil {
+			t.Fatalf("Tick: %v", err)
+		}
+		// The self-transition re-arms the timeout relative to the time of the tick.
+		dl, ok := m.NextDeadline()
+		if !ok || !dl.Equal(base.Add(20*time.Second)) {
+			t.Fatalf("re-armed deadline = (%v, %v), want (%v, true)", dl, ok, base.Add(20*time.Second))
+		}
+		if got := m.Stats().Timeouts; got != 1 {
+			t.Fatalf("timeouts = %d, want 1", got)
+		}
+	})
 }
 
 func TestTimeoutOnCompositeIsBuildError(t *testing.T) {
