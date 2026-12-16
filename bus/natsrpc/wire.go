@@ -130,7 +130,7 @@ func readResponseHeader(info *connect.CallInfo, src nats.Header) {
 // parseTimeout parses a Connect-Timeout-Ms value: milliseconds, at most ten
 // digits.
 func parseTimeout(s string) (time.Duration, *connect.Error) {
-	if len(s) == 0 || len(s) > maxTimeoutDigits {
+	if s == "" || len(s) > maxTimeoutDigits {
 		return 0, connect.Errorf(connect.CodeInvalidArgument, "parse timeout: %q is not 1 to %d digits", s, maxTimeoutDigits)
 	}
 	var ms int64 // an int64, since ten digits overflow a 32-bit int

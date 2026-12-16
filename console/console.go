@@ -412,7 +412,7 @@ func (s *Shell) replaceLine(old []byte, newLine string) []byte {
 // line (cursor is repositioned to the end by the caller).
 func (s *Shell) tabComplete(line []byte) []byte {
 	text := string(line)
-	trailingSpace := len(text) > 0 && text[len(text)-1] == ' '
+	trailingSpace := text != "" && text[len(text)-1] == ' '
 	fields := strings.Fields(text)
 
 	// Determine the partial word under completion and the candidate set.
