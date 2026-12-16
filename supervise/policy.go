@@ -73,6 +73,10 @@ type Backoff struct {
 	Base time.Duration
 	// Cap bounds the delay.
 	Cap time.Duration
+	// ResetAfter is how long an incarnation must run before the next restart
+	// starts again from Base. Zero means the intensity window, or
+	// [DefaultResetAfter] when intensity is not limited.
+	ResetAfter time.Duration
 }
 
 // DefaultBackoff is the restart backoff used when none is configured.
@@ -80,6 +84,10 @@ var DefaultBackoff = Backoff{
 	Base: 100 * time.Millisecond,
 	Cap:  30 * time.Second,
 }
+
+// DefaultResetAfter is the stable run time that resets a backoff when neither
+// the Backoff nor an intensity window says otherwise.
+const DefaultResetAfter = time.Minute
 
 // maxBackoff is the largest Cap that cannot overflow when next triples it.
 const maxBackoff = time.Duration(math.MaxInt64 / 3)
@@ -93,23 +101,21 @@ func (b Backoff) validate() error {
 		return fmt.Errorf("backoff cap %s is below base %s", b.Cap, b.Base)
 	case b.Cap > maxBackoff:
 		return fmt.Errorf("backoff cap %s is too large", b.Cap)
+	case b.ResetAfter < 0:
+		return fmt.Errorf("negative backoff reset %s", b.ResetAfter)
 	}
 	return nil
 }
 
-// next computes the next decorrelated-jitter delay given the previous one.
-// The recurrence is next = min(cap, rand[base, prev*3]). math/rand/v2 top-level
-// functions are concurrency-safe and require no seeding.
-func (b Backoff) next(prev time.Duration) time.Duration {
-	if prev < b.Base {
-		prev = b.Base
-	}
-	span := int64(prev)*3 - int64(b.Base)
-	if span <= 0 {
+// next returns the delay that follows prev, drawn uniformly from
+// [Base, min(Cap, 3*prev)). A prev of zero, the state after a reset, yields
+// Base. The caller owns r, which is not safe for concurrent use.
+func (b Backoff) next(prev time.Duration, r *rand.Rand) time.Duration {
+	hi := min(b.Cap, prev*3)
+	if hi <= b.Base {
 		return b.Base
 	}
-	d := min(time.Duration(rand.N(span))+b.Base, b.Cap)
-	return d
+	return b.Base + r.N(hi-b.Base)
 }
 
 // Intensity bounds how often a child may restart before the supervisor gives
