@@ -38,6 +38,7 @@ go get src.kyanite.computer/core
 | `fsm` | Generic compiled hierarchical state machine with snapshot/restore and DOT/Mermaid export |
 | `cfgstore` | Scree-backed typed configuration store |
 | `ramnor` | RAM-backed block device for Scree |
+| `netstack` | lneto TCP/IP stack on an Ethernet device: TCP and UDP sockets for `net.SocketFunc`, DHCP |
 | `console` | Shared interactive console |
 | `sshd` | Shared SSH management server |
 | `rpc` | The node's transport-agnostic ConnectRPC server: service registrars, interceptor chain, call timeout cap |
