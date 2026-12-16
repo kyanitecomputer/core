@@ -33,6 +33,13 @@ func (e *PanicError) Error() string {
 	return fmt.Sprintf("supervise: child %q panicked: %v", e.Child, e.Value)
 }
 
+// Unwrap returns the panic value when it is an error, so errors.Is and
+// errors.AsType see through the wrapper (for example to a runtime.Error).
+func (e *PanicError) Unwrap() error {
+	err, _ := e.Value.(error)
+	return err
+}
+
 // GoexitError reports that a child goroutine exited via runtime.Goexit (for
 // example a t.FailNow in a child, or an explicit Goexit) rather than returning.
 // Such an exit cannot be prevented, but it is reported instead of being
@@ -78,8 +85,8 @@ type SiblingFailure struct {
 	Err     error
 }
 
-func (e SiblingFailure) Error() string {
+func (e *SiblingFailure) Error() string {
 	return fmt.Sprintf("supervise: cancelled due to sibling %q failure: %v", e.Sibling, e.Err)
 }
 
-func (e SiblingFailure) Unwrap() error { return e.Err }
+func (e *SiblingFailure) Unwrap() error { return e.Err }
