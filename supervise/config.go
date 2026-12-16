@@ -98,8 +98,12 @@ func (s *Spec) validate() error {
 		return fmt.Errorf("%w: %q has no Start", ErrInvalidSpec, s.Name)
 	case s.Restart > Temporary:
 		return fmt.Errorf("%w: %q has unknown restart policy %d", ErrInvalidSpec, s.Name, s.Restart)
+	case s.OnAbandon > Replace:
+		return fmt.Errorf("%w: %q has unknown abandon policy %d", ErrInvalidSpec, s.Name, s.OnAbandon)
 	case s.Shutdown < 0:
 		return fmt.Errorf("%w: %q has negative shutdown %s", ErrInvalidSpec, s.Name, s.Shutdown)
+	case s.HoldLimit < 0:
+		return fmt.Errorf("%w: %q has negative hold limit %s", ErrInvalidSpec, s.Name, s.HoldLimit)
 	}
 	if s.Backoff != (Backoff{}) {
 		if err := s.Backoff.validate(); err != nil {

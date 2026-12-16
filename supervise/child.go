@@ -22,14 +22,18 @@ type Spec struct {
 	// Restart is the restart policy. The zero value is Permanent.
 	Restart Restart
 	// Shutdown is the grace period between cancellation and declaring the child
-	// Abandoned. Zero uses the supervisor default.
+	// Abandoned. Zero uses the supervisor default. A child that is a nested
+	// supervisor defaults to the time that supervisor needs to stop.
 	Shutdown time.Duration
 	// Backoff overrides the restart backoff for this child. The zero value uses
 	// the supervisor default.
 	Backoff Backoff
-	// Critical, when true, escalates (fails the supervisor) if this child is
-	// abandoned, instead of merely logging it.
-	Critical bool
+	// OnAbandon says what happens to the slot of a child that ignores its
+	// cancellation for the whole Shutdown grace. The zero value is [Hold].
+	OnAbandon AbandonPolicy
+	// HoldLimit bounds how long a [Hold] slot stays occupied after the grace
+	// elapsed. Zero means [HoldLimitFactor] times the Shutdown grace.
+	HoldLimit time.Duration
 	// PanicOnFault makes memory faults in Start (bad unsafe or MMIO pointers)
 	// recoverable panics via debug.SetPanicOnFault, so the guard contains
 	// them. Best effort: faults inside the runtime stay fatal.
@@ -37,6 +41,39 @@ type Spec struct {
 
 	sub *Supervisor // set by AddSupervisor, for Snapshot
 }
+
+// AbandonPolicy decides what a supervisor does with the slot of a child that
+// ignored cancellation past its Shutdown grace and is still running.
+type AbandonPolicy uint8
+
+const (
+	// Hold keeps the slot occupied, so there is never a second incarnation
+	// next to the first. When the goroutine finally exits, the restart policy
+	// applies as if it had exited in time. If [Spec.HoldLimit] elapses first
+	// the supervisor fails with an *AbandonedError, which parents propagate
+	// instead of restarting. Use it for anything that owns hardware, a socket,
+	// a file or a lock.
+	Hold AbandonPolicy = iota
+	// Replace starts a new incarnation while the old goroutine still runs. Use
+	// it only for stateless, idempotent children.
+	Replace
+)
+
+// String returns the policy name.
+func (p AbandonPolicy) String() string {
+	switch p {
+	case Hold:
+		return "hold"
+	case Replace:
+		return "replace"
+	default:
+		return "unknown"
+	}
+}
+
+// HoldLimitFactor is the number of Shutdown graces a [Hold] slot stays
+// occupied when [Spec.HoldLimit] is zero.
+const HoldLimitFactor = 4
 
 // childID is a stable per-supervisor identifier for a child record.
 type childID uint64
@@ -56,7 +93,11 @@ const (
 	// stQuiesced: exited as part of an in-progress group restart (OneForAll /
 	// RestForOne), awaiting the rest of the affected set before respawning.
 	stQuiesced
-	// stAbandoned: grace elapsed while still running; no longer waited on.
+	// stHeld: grace elapsed while still running; the slot stays occupied until
+	// the goroutine exits or the hold limit elapses.
+	stHeld
+	// stAbandoned: the goroutine outlived its grace and is no longer waited
+	// on, either because the supervisor is shutting down or the hold expired.
 	stAbandoned
 	// stDone: terminal, will not restart (Temporary, or clean Transient).
 	stDone
@@ -74,6 +115,8 @@ func (c childState) String() string {
 		return "stopping"
 	case stQuiesced:
 		return "quiesced"
+	case stHeld:
+		return "held"
 	case stAbandoned:
 		return "abandoned"
 	case stDone:
@@ -99,19 +142,20 @@ type child struct {
 	restarts  *ring.Ring[time.Time] // restart timestamps for intensity
 
 	// deadline is when the current state expires: the respawn time in
-	// stBackoff, the end of the grace period in stStopping.
+	// stBackoff, the end of the grace period in stStopping, the end of the
+	// hold in stHeld.
 	deadline time.Time
 
 	stopRequested  bool // Stop was called: do not restart on exit
 	restartPending bool // part of an in-progress group restart
 }
 
-// active reports whether the supervisor is still waiting on this child (either
-// a guard is running, a respawn is pending, or it is quiescing for a group
-// restart).
+// active reports whether the supervisor is still waiting on this child (a guard
+// is running, a respawn is pending, it is quiescing for a group restart, or its
+// slot is held).
 func (c *child) active() bool {
 	switch c.state {
-	case stRunning, stBackoff, stStopping, stQuiesced:
+	case stRunning, stBackoff, stStopping, stQuiesced, stHeld:
 		return true
 	default:
 		return false

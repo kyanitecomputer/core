@@ -87,6 +87,9 @@ func TestAddValidates(t *testing.T) {
 		{name: "no start", spec: Spec{Name: "a"}, wantErr: ErrInvalidSpec},
 		{name: "unknown restart", spec: Spec{Name: "a", Start: start, Restart: 7}, wantErr: ErrInvalidSpec},
 		{name: "negative shutdown", spec: Spec{Name: "a", Start: start, Shutdown: -1}, wantErr: ErrInvalidSpec},
+		{name: "replace policy", spec: Spec{Name: "a", Start: start, OnAbandon: Replace}},
+		{name: "unknown abandon policy", spec: Spec{Name: "a", Start: start, OnAbandon: 5}, wantErr: ErrInvalidSpec},
+		{name: "negative hold limit", spec: Spec{Name: "a", Start: start, HoldLimit: -1}, wantErr: ErrInvalidSpec},
 		{name: "backoff without base", spec: Spec{Name: "a", Start: start, Backoff: Backoff{Cap: 2}}, wantErr: ErrInvalidSpec},
 		{name: "backoff cap below base", spec: Spec{Name: "a", Start: start, Backoff: Backoff{Base: 3, Cap: 2}}, wantErr: ErrInvalidSpec},
 	}

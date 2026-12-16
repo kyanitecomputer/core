@@ -4,6 +4,7 @@ package supervise
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"time"
@@ -147,6 +148,11 @@ func (l *loop) handleExit(m exitMsg) {
 		l.emit(Event{Kind: EventLateReap, Child: c.spec.Name, Err: m.err})
 		return
 	}
+	if c.state == stHeld {
+		l.emit(Event{Kind: EventLateReap, Child: c.spec.Name, Err: m.err})
+		l.release(c)
+		return
+	}
 
 	l.emit(Event{Kind: EventExited, Child: c.spec.Name, Err: m.err})
 	l.resetBackoff(c)
@@ -164,6 +170,15 @@ func (l *loop) handleExit(m exitMsg) {
 		return
 	}
 
+	if ae, ok := errors.AsType[*AbandonedError](m.err); ok && c.spec.sub != nil {
+		// A subtree gave up on a child it could not stop: restarting the
+		// subtree would put a second owner on that resource.
+		c.state = stDone
+		l.active--
+		l.fail(ae)
+		return
+	}
+
 	if !shouldRestart(c.spec.Restart, m.err) {
 		c.state = stDone
 		l.active--
@@ -172,20 +187,41 @@ func (l *loop) handleExit(m exitMsg) {
 	}
 
 	if l.intensityExceeded(c) {
-		l.failure = &IntensityError{
+		err := &IntensityError{
 			Child:    c.spec.Name,
 			Restarts: l.cfg.Intensity.MaxRestarts,
 			Window:   l.cfg.Intensity.Window,
 		}
-		l.emit(Event{Kind: EventIntensity, Child: c.spec.Name, Err: l.failure})
+		l.emit(Event{Kind: EventIntensity, Child: c.spec.Name, Err: err})
 		c.state = stDone
 		l.active--
-		l.cancel(l.failure) // escalate: shut the rest down
+		l.fail(err)
 		return
 	}
 
 	l.sh.restarts.Add(1)
 	l.beginRestart(c, m.err)
+}
+
+// fail makes err the result of Run, unless one is already set, and shuts the
+// remaining children down.
+func (l *loop) fail(err error) {
+	if l.failure == nil {
+		l.failure = err
+	}
+	l.cancel(l.failure)
+}
+
+// release ends the hold on a child whose goroutine finally exited: it takes
+// the path an exit within the grace period would have taken.
+func (l *loop) release(c *child) {
+	if c.restartPending {
+		c.state = stQuiesced
+		l.maybeGroupRespawn()
+		return
+	}
+	c.state = stDone
+	l.active--
 }
 
 // shouldRestart applies a restart policy to an exit reason.
@@ -255,7 +291,7 @@ func (l *loop) beginRestart(c *child, err error) {
 // and already-terminal children are left untouched.
 func (l *loop) affectedIDs(c *child) []childID {
 	restartable := func(x *child) bool {
-		return x.spec.Restart != Temporary && x.state != stDone && x.state != stAbandoned
+		return x.spec.Restart != Temporary && !x.stopRequested && x.state != stDone && x.state != stAbandoned
 	}
 	switch l.cfg.Strategy {
 	case OneForAll:
@@ -284,12 +320,12 @@ func (l *loop) affectedIDs(c *child) []childID {
 }
 
 // maybeGroupRespawn respawns the pending affected set once every one of its
-// members has quiesced (none still running or stopping), in declaration order
-// after per-child backoff.
+// members has quiesced (none still running, stopping or held), in declaration
+// order after per-child backoff.
 func (l *loop) maybeGroupRespawn() {
 	for _, id := range l.order {
 		c := l.children[id]
-		if c.restartPending && (c.state == stRunning || c.state == stStopping) {
+		if c.restartPending && (c.state == stRunning || c.state == stStopping || c.state == stHeld) {
 			return // still quiescing
 		}
 	}
@@ -355,10 +391,14 @@ func (l *loop) stopChild(c *child) {
 		c.state = stDone
 		l.active--
 	}
+	// A child that is stopped is no longer part of a group restart, which must
+	// not wait for it or respawn it.
+	c.restartPending = false
+	l.maybeGroupRespawn()
 }
 
-// handleTimer respawns due backoff children and abandons children whose grace
-// has elapsed.
+// handleTimer respawns due backoff children, abandons those whose grace has
+// elapsed and fails the supervisor for holds that ran out.
 func (l *loop) handleTimer() {
 	now := time.Now()
 	for _, id := range l.order {
@@ -371,32 +411,55 @@ func (l *loop) handleTimer() {
 			l.spawn(c)
 		case stStopping:
 			l.abandon(c)
+		case stHeld:
+			l.expireHold(c)
 		}
 	}
 }
 
-// abandon gives up waiting for a child that ignored cancellation for its whole
-// grace period.
+// abandon applies the child's AbandonPolicy once it ignored cancellation for
+// its whole grace period.
 func (l *loop) abandon(c *child) {
 	grace := l.graceFor(c)
 	l.emit(Event{
 		Kind: EventAbandoned, Child: c.spec.Name, Extra: grace,
 		Err: &AbandonedError{Child: c.spec.Name, Elapsed: grace},
 	})
+	switch {
+	case l.shutting:
+		// Run must return within the grace: nothing is held or replaced.
+		c.state = stAbandoned
+		l.active--
+	case c.spec.OnAbandon == Replace:
+		l.replace(c)
+	default:
+		c.state = stHeld
+		c.deadline = time.Now().Add(l.holdLimitFor(c))
+	}
+}
+
+// replace stops waiting for the goroutine of c and, if c is part of a group
+// restart, lets the group start a new incarnation next to it.
+func (l *loop) replace(c *child) {
+	c.gen++ // the old goroutine's exit is now stale
 	if c.restartPending {
-		// Uncooperative during a group restart: respawn a fresh incarnation and
-		// stop waiting on the rogue one, whose exit is then stale.
-		c.gen++
 		c.state = stQuiesced
 		l.maybeGroupRespawn()
 		return
 	}
-	c.state = stAbandoned
+	c.state = stDone
 	l.active--
-	if c.spec.Critical && l.failure == nil {
-		l.failure = &AbandonedError{Child: c.spec.Name, Elapsed: grace}
-		l.cancel(l.failure)
-	}
+}
+
+// expireHold fails the supervisor for a child that was held for its whole
+// limit: it cannot be stopped, and starting another would give it two owners.
+func (l *loop) expireHold(c *child) {
+	err := &AbandonedError{Child: c.spec.Name, Elapsed: l.graceFor(c) + l.holdLimitFor(c)}
+	l.emit(Event{Kind: EventHoldExpired, Child: c.spec.Name, Extra: err.Elapsed, Err: err})
+	c.state = stAbandoned
+	c.restartPending = false
+	l.active--
+	l.fail(err)
 }
 
 // beginShutdown cancels all still-active children and moves them toward
@@ -420,18 +483,22 @@ func (l *loop) beginShutdown() {
 			// No goroutine running; the pending (re)spawn is cancelled.
 			c.state = stDone
 			l.active--
+		case stHeld:
+			// Run returns within the grace; the goroutine stays a straggler.
+			c.state = stAbandoned
+			l.active--
 		}
 	}
 }
 
 // rearm resets the single owned timer to the earliest pending deadline
-// (respawn or grace) across all children, or stops it if none is pending.
+// (respawn, grace or hold) across all children, or stops it if none is pending.
 func (l *loop) rearm() {
 	var earliest time.Time
 	found := false
 	for _, id := range l.order {
 		c := l.children[id]
-		if c.state != stBackoff && c.state != stStopping {
+		if c.state != stBackoff && c.state != stStopping && c.state != stHeld {
 			continue
 		}
 		if !found || c.deadline.Before(earliest) {
@@ -470,8 +537,21 @@ func (l *loop) resetBackoff(c *child) {
 }
 
 func (l *loop) graceFor(c *child) time.Duration {
-	if c.spec.Shutdown > 0 {
+	switch {
+	case c.spec.Shutdown > 0:
 		return c.spec.Shutdown
+	case c.spec.sub != nil:
+		// The subtree stops its own children within their graces; the margin
+		// keeps a healthy subtree from being abandoned at the same instant.
+		return c.spec.sub.shutdownBound() + l.cfg.DefaultShutdown
+	default:
+		return l.cfg.DefaultShutdown
 	}
-	return l.cfg.DefaultShutdown
+}
+
+func (l *loop) holdLimitFor(c *child) time.Duration {
+	if c.spec.HoldLimit > 0 {
+		return c.spec.HoldLimit
+	}
+	return HoldLimitFactor * l.graceFor(c)
 }
