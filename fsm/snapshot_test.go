@@ -4,6 +4,7 @@ package fsm
 
 import (
 	"context"
+	"errors"
 	"testing"
 )
 
@@ -78,7 +79,7 @@ func TestRestoreVersionMismatch(t *testing.T) {
 	}
 
 	snap := door.Instance().Snapshot()
-	if err := other.Instance().Restore(snap); err != ErrSnapshotVersion {
+	if err := other.Instance().Restore(snap); !errors.Is(err, ErrSnapshotVersion) {
 		t.Fatalf("Restore across topologies err = %v, want ErrSnapshotVersion", err)
 	}
 }
@@ -88,7 +89,7 @@ func TestRestoreUnknownState(t *testing.T) {
 	cfg := doorConfig(t, &trace)
 	snap := cfg.Instance().Snapshot()
 	snap.State = 99 // out of range
-	if err := cfg.Instance().Restore(snap); err != ErrUnknownState {
+	if err := cfg.Instance().Restore(snap); !errors.Is(err, ErrUnknownState) {
 		t.Fatalf("Restore out-of-range state err = %v, want ErrUnknownState", err)
 	}
 }

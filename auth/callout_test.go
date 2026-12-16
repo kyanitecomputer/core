@@ -3,6 +3,7 @@
 package auth_test
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -143,7 +144,7 @@ func TestCalloutRejectsUntrustedServer(t *testing.T) {
 }
 
 func TestNewCalloutValidation(t *testing.T) {
-	if _, err := auth.NewCallout(auth.CalloutConfig{}); err != auth.ErrCalloutIncomplete {
+	if _, err := auth.NewCallout(auth.CalloutConfig{}); !errors.Is(err, auth.ErrCalloutIncomplete) {
 		t.Fatalf("err = %v, want ErrCalloutIncomplete", err)
 	}
 }

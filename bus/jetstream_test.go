@@ -4,6 +4,7 @@ package bus_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -72,7 +73,7 @@ func TestEnsureStreamValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Streams: %v", err)
 	}
-	if err := streams.EnsureStream(context.Background(), bus.StreamConfig{}); err != bus.ErrNoStreamName {
+	if err := streams.EnsureStream(context.Background(), bus.StreamConfig{}); !errors.Is(err, bus.ErrNoStreamName) {
 		t.Fatalf("empty name err = %v, want ErrNoStreamName", err)
 	}
 }

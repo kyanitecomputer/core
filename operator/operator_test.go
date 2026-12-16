@@ -65,7 +65,7 @@ func TestTree(t *testing.T) {
 	}
 
 	cancel()
-	if err := <-done; err != context.Canceled {
+	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run = %v", err)
 	}
 	tree = op.Tree()

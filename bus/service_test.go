@@ -5,6 +5,7 @@ package bus_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -112,7 +113,7 @@ func TestServiceValidation(t *testing.T) {
 	}
 	t.Cleanup(c.Close)
 
-	if _, err := c.AddService(bus.ServiceConfig{}); err != bus.ErrNoServiceName {
+	if _, err := c.AddService(bus.ServiceConfig{}); !errors.Is(err, bus.ErrNoServiceName) {
 		t.Fatalf("empty name err = %v, want ErrNoServiceName", err)
 	}
 	svc, err := c.AddService(bus.ServiceConfig{Name: "v"})
@@ -121,10 +122,10 @@ func TestServiceValidation(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = svc.Stop() })
 
-	if err := svc.AddEndpoint(bus.EndpointConfig{Handler: func(context.Context, bus.Request) {}}); err != bus.ErrNoEndpointName {
+	if err := svc.AddEndpoint(bus.EndpointConfig{Handler: func(context.Context, bus.Request) {}}); !errors.Is(err, bus.ErrNoEndpointName) {
 		t.Fatalf("no-name endpoint err = %v, want ErrNoEndpointName", err)
 	}
-	if err := svc.AddEndpoint(bus.EndpointConfig{Name: "x"}); err != bus.ErrNoHandler {
+	if err := svc.AddEndpoint(bus.EndpointConfig{Name: "x"}); !errors.Is(err, bus.ErrNoHandler) {
 		t.Fatalf("no-handler endpoint err = %v, want ErrNoHandler", err)
 	}
 }

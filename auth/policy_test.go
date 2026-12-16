@@ -95,7 +95,7 @@ func TestBuildRejectsEmptySubject(t *testing.T) {
 	b.Capability("bad").Publish("")
 	if _, err := b.Build(); err == nil {
 		t.Fatal("expected PolicyBuildError for empty subject")
-	} else if _, ok := err.(*PolicyBuildError); !ok {
+	} else if _, ok := errors.AsType[*PolicyBuildError](err); !ok {
 		t.Fatalf("err = %v, want *PolicyBuildError", err)
 	}
 }
