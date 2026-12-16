@@ -124,7 +124,7 @@ func echoTCP(t *testing.T, server, client *Stack) {
 			return
 		}
 		defer conn.Close()
-		io.Copy(conn, conn)
+		_, _ = io.Copy(conn, conn)
 	})
 
 	remote := &net.TCPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 7}
@@ -156,7 +156,7 @@ func echoUDP(t *testing.T, server, client *Stack) {
 		if err != nil {
 			return
 		}
-		pc.WriteTo(buf[:n], from)
+		_, _ = pc.WriteTo(buf[:n], from)
 	})
 
 	remote := &net.UDPAddr{IP: net.IPv4(10, 0, 0, 1), Port: 7}
@@ -172,7 +172,9 @@ func echoUDP(t *testing.T, server, client *Stack) {
 func checkEcho(t *testing.T, conn net.Conn) {
 	t.Helper()
 	const msg = "ping through the stack"
-	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := conn.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatalf("SetDeadline() error = %v", err)
+	}
 	if _, err := conn.Write([]byte(msg)); err != nil {
 		t.Fatalf("Write() error = %v", err)
 	}
