@@ -5,7 +5,11 @@ package operator
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"src.kyanite.computer/core/supervise"
 )
@@ -13,8 +17,7 @@ import (
 func TestTree(t *testing.T) {
 	ready := make(chan struct{})
 	block := func(ctx context.Context) error { <-ctx.Done(); return nil }
-	cfg := DefaultConfig()
-	cfg.Name = "test"
+	cfg := quietConfig()
 	cfg.Services = []Service{
 		PermanentFunc("console", func(ctx context.Context) error { close(ready); return block(ctx) }),
 		{}, // nil service is skipped
@@ -84,3 +87,104 @@ type fn struct {
 func namedFunc(name string, f func(context.Context) error) fn { return fn{name, f} }
 func (f fn) Name() string                                     { return f.name }
 func (f fn) Start(ctx context.Context) error                  { return f.fn(ctx) }
+
+func quietConfig() Config {
+	cfg := DefaultConfig()
+	cfg.Name = "test"
+	cfg.Supervise.Logger = nil
+	return cfg
+}
+
+func TestNewValidates(t *testing.T) {
+	tests := []struct {
+		name    string
+		mod     func(*Config)
+		wantErr error
+	}{
+		{name: "default", mod: func(*Config) {}},
+		{name: "empty name takes the default", mod: func(c *Config) { c.Name = "" }},
+		{name: "bad supervisor config", mod: func(c *Config) { c.Supervise.Strategy = 9 }, wantErr: supervise.ErrInvalidConfig},
+		{name: "bad service", mod: func(c *Config) {
+			c.Services = []Service{{Service: namedFunc("", nil)}}
+		}, wantErr: supervise.ErrInvalidSpec},
+		{name: "bad shutdown", mod: func(c *Config) {
+			c.Services = []Service{{Service: namedFunc("x", nil), Shutdown: -1}}
+		}, wantErr: supervise.ErrInvalidSpec},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := quietConfig()
+			tt.mod(&cfg)
+			if _, err := New(cfg); !errors.Is(err, tt.wantErr) {
+				t.Fatalf("New = %v, want %v", err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// TestServiceSettings checks that a Service's supervision settings reach the
+// supervisor: under OneForAll, a failing service takes a stubborn one down, and
+// what happens to the stubborn one depends on Shutdown and OnAbandon.
+func TestServiceSettings(t *testing.T) {
+	const grace = 10 * time.Millisecond
+	tests := []struct {
+		name       string
+		shutdown   time.Duration
+		policy     supervise.AbandonPolicy
+		observeAt  time.Duration
+		wantStarts int64
+	}{
+		{name: "hold waits for the stubborn service", policy: supervise.Hold, shutdown: grace, observeAt: 3 * grace, wantStarts: 1},
+		{name: "replace starts it again after the grace", policy: supervise.Replace, shutdown: grace, observeAt: 5 * grace, wantStarts: 2},
+		{name: "replace waits for the service's own grace", policy: supervise.Replace, shutdown: 10 * grace, observeAt: 5 * grace, wantStarts: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				release := make(chan struct{})
+				var failed atomic.Bool
+				var starts atomic.Int64
+				cfg := quietConfig()
+				cfg.Supervise.Strategy = supervise.OneForAll
+				cfg.Supervise.DefaultBackoff = supervise.Backoff{Base: time.Millisecond, Cap: time.Millisecond}
+				cfg.Services = []Service{
+					PermanentFunc("trigger", func(ctx context.Context) error {
+						if failed.CompareAndSwap(false, true) {
+							return errors.New("boom")
+						}
+						<-ctx.Done()
+						return nil
+					}),
+					{Service: namedFunc("stubborn", func(ctx context.Context) error {
+						if starts.Add(1) > 1 {
+							<-ctx.Done()
+							return nil
+						}
+						<-release
+						return nil
+					}), Shutdown: tt.shutdown, OnAbandon: tt.policy},
+				}
+				op, err := New(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan error, 1)
+				go func() { done <- op.Run(ctx) }()
+
+				synctest.Sleep(tt.observeAt)
+				if got := starts.Load(); got != tt.wantStarts {
+					t.Errorf("stubborn started %d times, want %d", got, tt.wantStarts)
+				}
+				if got := op.Stats().Restarts; got != 1 {
+					t.Errorf("restarts = %d, want 1", got)
+				}
+				close(release)
+				cancel()
+				if err := <-done; !errors.Is(err, context.Canceled) {
+					t.Fatalf("Run = %v", err)
+				}
+			})
+		})
+	}
+}
