@@ -43,6 +43,9 @@ type Config struct {
 	EventBuffer int
 	// Logger receives every lifecycle event. Nil disables logging.
 	Logger *slog.Logger
+	// Seed seeds the backoff jitter. Zero picks a random seed; tests set it to
+	// make restarts reproducible.
+	Seed uint64
 }
 
 // DefaultConfig returns the baseline configuration. Its Logger is

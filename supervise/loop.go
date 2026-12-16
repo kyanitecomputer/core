@@ -5,6 +5,7 @@ package supervise
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"src.kyanite.computer/core/supervise/internal/ring"
@@ -25,6 +26,7 @@ type loop struct {
 	exitCh chan exitMsg
 	cmdCh  chan command
 	timer  *time.Timer
+	rng    *rand.Rand
 
 	children map[childID]*child
 	order    []childID
@@ -61,6 +63,7 @@ func newLoop(s *Supervisor, parent context.Context) *loop {
 		cmdCh:    make(chan command),
 		children: make(map[childID]*child, len(s.specs)),
 		timer:    time.NewTimer(time.Hour),
+		rng:      newRand(s.cfg.Seed),
 	}
 	l.timer.Stop()
 	// Children see the parent's values but not its cancellation: the loop
@@ -68,6 +71,13 @@ func newLoop(s *Supervisor, parent context.Context) *loop {
 	// parent's.
 	l.ctx, l.cancel = context.WithCancelCause(context.WithoutCancel(parent))
 	return l
+}
+
+func newRand(seed uint64) *rand.Rand {
+	if seed == 0 {
+		seed = rand.Uint64()
+	}
+	return rand.New(rand.NewPCG(seed, seed))
 }
 
 // run is the supervisor loop. It returns when no child is left to wait for.
@@ -139,6 +149,7 @@ func (l *loop) handleExit(m exitMsg) {
 	}
 
 	l.emit(Event{Kind: EventExited, Child: c.spec.Name, Err: m.err})
+	l.resetBackoff(c)
 
 	if c.state == stStopping {
 		if c.restartPending {
@@ -289,7 +300,7 @@ func (l *loop) maybeGroupRespawn() {
 			continue
 		}
 		c.restartPending = false
-		c.backoff = l.backoffFor(c).next(c.backoff)
+		c.backoff = l.backoffFor(c).next(c.backoff, l.rng)
 		c.deadline = now.Add(c.backoff)
 		c.state = stBackoff
 		l.emit(Event{Kind: EventRestarting, Child: c.spec.Name, Extra: c.backoff})
@@ -440,6 +451,22 @@ func (l *loop) backoffFor(c *child) Backoff {
 		return c.spec.Backoff
 	}
 	return l.cfg.DefaultBackoff
+}
+
+// resetBackoff forgets the delay history of a child whose incarnation ran long
+// enough to count as stable.
+func (l *loop) resetBackoff(c *child) {
+	after := l.backoffFor(c).ResetAfter
+	switch {
+	case after > 0:
+	case l.cfg.Intensity.enabled():
+		after = l.cfg.Intensity.Window
+	default:
+		after = DefaultResetAfter
+	}
+	if time.Since(c.startedAt) >= after {
+		c.backoff = 0
+	}
 }
 
 func (l *loop) graceFor(c *child) time.Duration {
