@@ -128,14 +128,6 @@ func (w *writer) strAlways(field int, s string) {
 	w.end(m)
 }
 
-// bytes writes a bytes field. An empty value is omitted.
-func (w *writer) bytes(field int, p []byte) {
-	if len(p) == 0 {
-		return
-	}
-	w.bytesAlways(field, p)
-}
-
 //go:noinline
 func (w *writer) bytesAlways(field int, p []byte) {
 	w.tag(field, wireBytes)
