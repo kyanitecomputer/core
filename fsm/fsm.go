@@ -624,9 +624,6 @@ func (i *Instance[S, T, E]) runAction(ctx context.Context, a Action[S, T, E], tr
 	return nil
 }
 
-// State returns the current leaf state. IsIn reports true for the current leaf
-// and every ancestor.
-//
 // IsIn reports whether the machine is currently in state s, taking hierarchy
 // into account: it is true when s is the current leaf or any of its ancestors.
 func (i *Instance[S, T, E]) IsIn(s S) bool {
