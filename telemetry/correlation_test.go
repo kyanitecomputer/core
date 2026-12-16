@@ -47,8 +47,8 @@ func spanCtx(t *testing.T) (context.Context, trace.SpanContext) {
 }
 
 func TestTraceHandlerStampsIDs(t *testing.T) {
-	cap := &captureHandler{}
-	h := traceHandler{inner: cap}
+	captured := &captureHandler{}
+	h := traceHandler{inner: captured}
 	ctx, sc := spanCtx(t)
 
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "hello", 0)
@@ -56,23 +56,23 @@ func TestTraceHandlerStampsIDs(t *testing.T) {
 		t.Fatalf("Handle: %v", err)
 	}
 
-	if v, ok := cap.attrs[keys.TraceID]; !ok || v.String() != sc.TraceID().String() {
+	if v, ok := captured.attrs[keys.TraceID]; !ok || v.String() != sc.TraceID().String() {
 		t.Fatalf("trace_id = %v (present=%v), want %s", v, ok, sc.TraceID())
 	}
-	if v, ok := cap.attrs[keys.SpanID]; !ok || v.String() != sc.SpanID().String() {
+	if v, ok := captured.attrs[keys.SpanID]; !ok || v.String() != sc.SpanID().String() {
 		t.Fatalf("span_id = %v (present=%v), want %s", v, ok, sc.SpanID())
 	}
 }
 
 func TestTraceHandlerNoContextIsPassthrough(t *testing.T) {
-	cap := &captureHandler{}
-	h := traceHandler{inner: cap}
+	captured := &captureHandler{}
+	h := traceHandler{inner: captured}
 
 	r := slog.NewRecord(time.Now(), slog.LevelInfo, "hello", 0)
 	if err := h.Handle(context.Background(), r); err != nil {
 		t.Fatalf("Handle: %v", err)
 	}
-	if _, ok := cap.attrs[keys.TraceID]; ok {
+	if _, ok := captured.attrs[keys.TraceID]; ok {
 		t.Fatal("trace_id stamped despite no span context")
 	}
 }
