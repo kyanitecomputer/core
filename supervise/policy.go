@@ -3,6 +3,9 @@
 package supervise
 
 import (
+	"errors"
+	"fmt"
+	"math"
 	"math/rand/v2"
 	"time"
 )
@@ -62,46 +65,50 @@ func (s Strategy) String() string {
 }
 
 // Backoff configures the delay between restarts using decorrelated jitter,
-// which spreads restarts to avoid thundering herds without shared state.
+// which spreads restarts to avoid thundering herds without shared state. A
+// Backoff is either the zero value (inherit the default) or satisfies
+// 0 < Base <= Cap.
 type Backoff struct {
-	// Base is the minimum (and initial) delay. If <= 0, DefaultBackoff.Base.
+	// Base is the minimum (and initial) delay.
 	Base time.Duration
-	// Cap bounds the delay. If <= 0, DefaultBackoff.Cap.
+	// Cap bounds the delay.
 	Cap time.Duration
 }
 
-// DefaultBackoff is used when a Backoff field is left zero.
+// DefaultBackoff is the restart backoff used when none is configured.
 var DefaultBackoff = Backoff{
 	Base: 100 * time.Millisecond,
 	Cap:  30 * time.Second,
 }
 
-func (b Backoff) normalized() Backoff {
-	if b.Base <= 0 {
-		b.Base = DefaultBackoff.Base
+// maxBackoff is the largest Cap that cannot overflow when next triples it.
+const maxBackoff = time.Duration(math.MaxInt64 / 3)
+
+// validate reports whether b satisfies 0 < Base <= Cap <= maxBackoff.
+func (b Backoff) validate() error {
+	switch {
+	case b.Base <= 0:
+		return fmt.Errorf("backoff base %s must be positive", b.Base)
+	case b.Cap < b.Base:
+		return fmt.Errorf("backoff cap %s is below base %s", b.Cap, b.Base)
+	case b.Cap > maxBackoff:
+		return fmt.Errorf("backoff cap %s is too large", b.Cap)
 	}
-	if b.Cap <= 0 {
-		b.Cap = DefaultBackoff.Cap
-	}
-	if b.Cap < b.Base {
-		b.Cap = b.Base
-	}
-	return b
+	return nil
 }
 
 // next computes the next decorrelated-jitter delay given the previous one.
 // The recurrence is next = min(cap, rand[base, prev*3]). math/rand/v2 top-level
 // functions are concurrency-safe and require no seeding.
 func (b Backoff) next(prev time.Duration) time.Duration {
-	bb := b.normalized()
-	if prev < bb.Base {
-		prev = bb.Base
+	if prev < b.Base {
+		prev = b.Base
 	}
-	span := int64(prev)*3 - int64(bb.Base)
+	span := int64(prev)*3 - int64(b.Base)
 	if span <= 0 {
-		return bb.Base
+		return b.Base
 	}
-	d := min(time.Duration(rand.N(span))+bb.Base, bb.Cap)
+	d := min(time.Duration(rand.N(span))+b.Base, b.Cap)
 	return d
 }
 
@@ -111,11 +118,22 @@ func (b Backoff) next(prev time.Duration) time.Duration {
 // for the device runtimes, whose permanent services must survive transient
 // faults forever.
 type Intensity struct {
-	// MaxRestarts is the number of restarts tolerated within Window. <= 0
+	// MaxRestarts is the number of restarts tolerated within Window. Zero
 	// disables the limit.
 	MaxRestarts int
 	// Window is the sliding time window over which restarts are counted.
 	Window time.Duration
+}
+
+// validate reports whether i is either disabled or a complete limit.
+func (i Intensity) validate() error {
+	switch {
+	case i.MaxRestarts < 0 || i.Window < 0:
+		return errors.New("negative intensity")
+	case i.MaxRestarts > 0 && i.Window == 0:
+		return errors.New("intensity needs a window")
+	}
+	return nil
 }
 
 // enabled reports whether the intensity limit is active.

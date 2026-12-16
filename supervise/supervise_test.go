@@ -1,534 +1,380 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
+// Copyright (c) The Kyanite Authors
 
 package supervise
 
 import (
 	"context"
 	"errors"
-	"io"
-	"log/slog"
 	"runtime"
-	"slices"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
-// quietLogger discards supervision events so tests stay silent.
-func quietLogger() *slog.Logger {
-	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
-}
+// settle is how long, in fake time, the tests wait for restarts to play out.
+const settle = time.Minute
 
-// fastBackoff makes restarts effectively immediate so real-time tests stay quick.
-func fastBackoff() Option {
-	return WithDefaultBackoff(Backoff{Base: time.Millisecond, Cap: 2 * time.Millisecond})
-}
-
-// runAsync starts s.Run in a goroutine and returns a channel delivering its result.
-func runAsync(s *Supervisor, ctx context.Context) <-chan error {
-	errc := make(chan error, 1)
-	go func() { errc <- s.Run(ctx) }()
-	return errc
-}
-
-func TestTemporaryRunsOnce(t *testing.T) {
-	var runs atomic.Int64
-	s := New("t", quietOpts(fastBackoff())...)
-	s.Add(Spec{Name: "temp", Restart: Temporary, Start: func(context.Context) error {
-		runs.Add(1)
-		return errors.New("boom")
-	}})
-
-	if err := s.Run(context.Background()); err != nil {
-		t.Fatalf("Run returned %v, want nil", err)
+func TestRestartPolicy(t *testing.T) {
+	tests := []struct {
+		name     string
+		restart  Restart
+		script   []exitKind
+		wantRuns int64
+		wantErrs []string // type of each exit error, in order
+		finishes bool     // Run returns without cancellation
+	}{
+		{name: "permanent restarts clean returns", restart: Permanent, script: []exitKind{exitNil, exitNil},
+			wantRuns: 3, wantErrs: []string{"", ""}},
+		{name: "permanent restarts every failure", restart: Permanent,
+			script:   []exitKind{exitError, exitPanic, exitGoexit, exitPanicNil},
+			wantRuns: 5, wantErrs: []string{"error", "panic", "goexit", "panic"}},
+		{name: "transient stops at a clean return", restart: Transient, script: []exitKind{exitError, exitNil},
+			wantRuns: 2, wantErrs: []string{"error", ""}, finishes: true},
+		{name: "transient restarts panic and goexit", restart: Transient,
+			script:   []exitKind{exitPanic, exitGoexit, exitNil},
+			wantRuns: 3, wantErrs: []string{"panic", "goexit", ""}, finishes: true},
+		{name: "temporary runs once after an error", restart: Temporary, script: []exitKind{exitError},
+			wantRuns: 1, wantErrs: []string{"error"}, finishes: true},
+		{name: "temporary runs once after a panic", restart: Temporary, script: []exitKind{exitPanic},
+			wantRuns: 1, wantErrs: []string{"panic"}, finishes: true},
 	}
-	if got := runs.Load(); got != 1 {
-		t.Fatalf("Temporary ran %d times, want 1", got)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var runs atomic.Int64
+				s := newTestSupervisor(t)
+				mustAdd(t, s, Spec{Name: "c", Restart: tt.restart, Start: scripted(&runs, tt.script...)})
+				events := collectEvents(s)
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				errc := runAsync(s, ctx)
+				synctest.Sleep(settle)
+				if !tt.finishes {
+					cancel()
+				}
+				err := <-errc
+				wantErr := error(nil)
+				if !tt.finishes {
+					wantErr = context.Canceled
+				}
+				if !errors.Is(err, wantErr) {
+					t.Fatalf("Run = %v, want %v", err, wantErr)
+				}
+				if got := runs.Load(); got != tt.wantRuns {
+					t.Errorf("runs = %d, want %d", got, tt.wantRuns)
+				}
+
+				var gotErrs []string
+				for _, e := range events() {
+					// The last incarnation of a running child exits on cancellation.
+					if e.Kind == EventExited && e.Child == "c" && !errors.Is(e.Err, context.Canceled) {
+						gotErrs = append(gotErrs, errKind(e.Err))
+					}
+				}
+				if len(gotErrs) != len(tt.wantErrs) {
+					t.Fatalf("exit errors = %v, want %v", gotErrs, tt.wantErrs)
+				}
+				for i := range gotErrs {
+					if gotErrs[i] != tt.wantErrs[i] {
+						t.Errorf("exit %d = %q, want %q", i, gotErrs[i], tt.wantErrs[i])
+					}
+				}
+			})
+		})
 	}
 }
 
-func TestTransientRestartsUntilSuccess(t *testing.T) {
-	var runs atomic.Int64
-	s := New("t", quietOpts(fastBackoff())...)
-	s.Add(Spec{Name: "trans", Restart: Transient, Start: func(context.Context) error {
-		if runs.Add(1) < 3 {
-			return errors.New("fail")
+func errKind(err error) string {
+	if pe, ok := errors.AsType[*PanicError](err); ok {
+		if _, nilPanic := pe.Value.(*runtime.PanicNilError); nilPanic || pe.Value == "kaboom" {
+			return "panic"
 		}
-		return nil // third run succeeds; Transient must then stop
-	}})
-
-	if err := s.Run(context.Background()); err != nil {
-		t.Fatalf("Run returned %v, want nil", err)
+		return "panic?"
 	}
-	if got := runs.Load(); got != 3 {
-		t.Fatalf("Transient ran %d times, want 3 (2 failures + 1 success)", got)
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, errBoom):
+		return "error"
 	}
-}
-
-func TestPermanentKeepsRestarting(t *testing.T) {
-	var runs atomic.Int64
-	s := New("t", quietOpts(fastBackoff())...)
-	s.Add(Spec{Name: "perm", Restart: Permanent, Start: func(context.Context) error {
-		runs.Add(1)
-		return nil // clean return; Permanent restarts anyway
-	}})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := runAsync(s, ctx)
-	waitFor(t, func() bool { return runs.Load() >= 3 })
-	cancel()
-	if err := <-errc; !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run returned %v, want context.Canceled", err)
+	if _, ok := errors.AsType[*GoexitError](err); ok {
+		return "goexit"
 	}
-	if got := runs.Load(); got < 3 {
-		t.Fatalf("Permanent ran %d times, want >= 3", got)
-	}
-}
-
-func TestPanicContained(t *testing.T) {
-	var runs atomic.Int64
-	rec := &recordHandler{}
-	s := New("t", WithLogger(slog.New(rec)), fastBackoff())
-	s.Add(Spec{Name: "panicker", Restart: Permanent, Start: func(context.Context) error {
-		runs.Add(1)
-		panic("kaboom")
-	}})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := runAsync(s, ctx)
-	waitFor(t, func() bool { return runs.Load() >= 2 })
-	cancel()
-	if err := <-errc; !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run returned %v, want context.Canceled", err)
-	}
-	if !rec.sawError("panicked") {
-		t.Fatalf("expected a contained panic error to be logged; events: %v", rec.errors())
-	}
-}
-
-func TestGoexitContained(t *testing.T) {
-	var runs atomic.Int64
-	rec := &recordHandler{}
-	s := New("t", WithLogger(slog.New(rec)), fastBackoff())
-	s.Add(Spec{Name: "goexiter", Restart: Permanent, Start: func(context.Context) error {
-		runs.Add(1)
-		runtime.Goexit()
-		return nil
-	}})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := runAsync(s, ctx)
-	waitFor(t, func() bool { return runs.Load() >= 2 })
-	cancel()
-	if err := <-errc; !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run returned %v, want context.Canceled", err)
-	}
-	if !rec.sawError("Goexit") {
-		t.Fatalf("expected a contained Goexit error to be logged; events: %v", rec.errors())
-	}
+	return err.Error()
 }
 
 func TestGracefulShutdown(t *testing.T) {
-	started := make(chan struct{}, 1) // the send is non-blocking and may run before the receive
-	s := New("t", quietOpts()...)
-	s.Add(Spec{Name: "coop", Restart: Permanent, Start: func(ctx context.Context) error {
-		select {
-		case started <- struct{}{}:
-		default:
-		}
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := runAsync(s, ctx)
-	<-started
-	cancel()
-	select {
-	case err := <-errc:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Run returned %v, want context.Canceled", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run did not return promptly after cancellation")
-	}
-}
-
-func TestAbandonment(t *testing.T) {
-	release := make(chan struct{})
-	var released sync.Once
-	defer released.Do(func() { close(release) })
-
-	rec := &recordHandler{}
-	s := New("t", WithLogger(slog.New(rec)), WithDefaultShutdown(20*time.Millisecond))
-	s.Add(Spec{Name: "stubborn", Restart: Permanent, Start: func(context.Context) error {
-		<-release // deliberately ignores ctx
-		return nil
-	}})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := runAsync(s, ctx)
-	time.Sleep(20 * time.Millisecond) // let it start
-	start := time.Now()
-	cancel()
-	select {
-	case err := <-errc:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("Run returned %v, want context.Canceled", err)
-		}
-		if elapsed := time.Since(start); elapsed < 15*time.Millisecond {
-			t.Fatalf("Run returned after %s, expected to wait ~grace (20ms)", elapsed)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run blocked on an uncooperative child (abandonment failed)")
-	}
-	if !rec.sawEvent("abandoned") {
-		t.Fatalf("expected an abandonment event; events: %v", rec.kinds())
-	}
-	released.Do(func() { close(release) }) // let the rogue goroutine exit
-}
-
-func TestIntensityEscalates(t *testing.T) {
-	var runs atomic.Int64
-	s := New("t", WithLogger(quietLogger()), fastBackoff(), WithIntensity(3, time.Minute))
-	s.Add(Spec{Name: "crashloop", Restart: Permanent, Start: func(context.Context) error {
-		runs.Add(1)
-		return errors.New("boom")
-	}})
-
-	err := s.Run(context.Background())
-	ie, ok := errors.AsType[*IntensityError](err)
-	if !ok {
-		t.Fatalf("Run returned %v, want *IntensityError", err)
-	}
-	if ie.Restarts != 3 {
-		t.Fatalf("IntensityError.Restarts = %d, want 3", ie.Restarts)
-	}
-	if runs.Load() < 4 {
-		t.Fatalf("crashloop ran %d times, want >= 4 before escalation", runs.Load())
-	}
-}
-
-func TestSynctestCompat(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		done := make(chan struct{})
-		s := New("t", quietOpts()...)
-		s.Add(Spec{Name: "coop", Restart: Permanent, Start: func(ctx context.Context) error {
-			<-ctx.Done()
-			close(done)
-			return ctx.Err()
+		s := newTestSupervisor(t)
+		mustAdd(t, s, Spec{Name: "a", Start: blockUntilDone}, Spec{Name: "b", Start: blockUntilDone})
+		ctx, cancel := context.WithCancel(context.Background())
+		start := time.Now()
+		errc := runAsync(s, ctx)
+		synctest.Wait()
+		cancel()
+		if err := <-errc; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Errorf("shutdown took %s of fake time, want none for cooperative children", elapsed)
+		}
+	})
+}
+
+func TestStrategy(t *testing.T) {
+	tests := []struct {
+		name     string
+		strategy Strategy
+		failing  int
+		wantRuns [3]int64
+	}{
+		{name: "one for one", strategy: OneForOne, failing: 1, wantRuns: [3]int64{1, 2, 1}},
+		{name: "one for all", strategy: OneForAll, failing: 1, wantRuns: [3]int64{2, 2, 2}},
+		{name: "rest for one from the middle", strategy: RestForOne, failing: 1, wantRuns: [3]int64{1, 2, 2}},
+		{name: "rest for one from the first", strategy: RestForOne, failing: 0, wantRuns: [3]int64{2, 2, 2}},
+		{name: "rest for one from the last", strategy: RestForOne, failing: 2, wantRuns: [3]int64{1, 1, 2}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var runs [3]atomic.Int64
+				s := newTestSupervisor(t, func(c *Config) { c.Strategy = tt.strategy })
+				for i := range runs {
+					mustAdd(t, s, Spec{Name: string(rune('a' + i)), Start: func(ctx context.Context) error {
+						if runs[i].Add(1) == 1 && i == tt.failing {
+							return errBoom
+						}
+						return blockUntilDone(ctx)
+					}})
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				errc := runAsync(s, ctx)
+				synctest.Sleep(settle)
+				cancel()
+				<-errc
+				for i := range runs {
+					if got := runs[i].Load(); got != tt.wantRuns[i] {
+						t.Errorf("child %d ran %d times, want %d", i, got, tt.wantRuns[i])
+					}
+				}
+				if got := s.Stats().Restarts; got != 1 {
+					t.Errorf("restarts = %d, want 1 (a group restart counts once)", got)
+				}
+			})
+		})
+	}
+}
+
+func TestIntensity(t *testing.T) {
+	tests := []struct {
+		name      string
+		max       int
+		window    time.Duration
+		runFor    time.Duration // how long each incarnation lives before failing
+		wantRuns  int64
+		wantError bool
+	}{
+		{name: "crash loop exceeds the limit", max: 3, window: time.Minute, wantRuns: 4, wantError: true},
+		{name: "slow failures stay inside the limit", max: 3, window: time.Second, runFor: time.Second, wantRuns: 10},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var runs atomic.Int64
+				s := newTestSupervisor(t, func(c *Config) { c.Intensity = Intensity{MaxRestarts: tt.max, Window: tt.window} })
+				mustAdd(t, s, Spec{Name: "loop", Start: func(ctx context.Context) error {
+					if runs.Add(1) >= tt.wantRuns && !tt.wantError {
+						return blockUntilDone(ctx)
+					}
+					time.Sleep(tt.runFor)
+					return errBoom
+				}})
+				ctx, cancel := context.WithCancel(context.Background())
+				errc := runAsync(s, ctx)
+				synctest.Sleep(settle)
+				if !tt.wantError {
+					cancel()
+				}
+				err := <-errc
+				cancel()
+				ie, ok := errors.AsType[*IntensityError](err)
+				if ok != tt.wantError {
+					t.Fatalf("Run = %v, want IntensityError=%v", err, tt.wantError)
+				}
+				if ok && (ie.Restarts != tt.max || ie.Child != "loop") {
+					t.Errorf("IntensityError = %+v, want %d restarts of loop", ie, tt.max)
+				}
+				if got := runs.Load(); got != tt.wantRuns {
+					t.Errorf("runs = %d, want %d", got, tt.wantRuns)
+				}
+			})
+		})
+	}
+}
+
+func TestAbandonmentAtShutdown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		s := newTestSupervisor(t, func(c *Config) { c.DefaultShutdown = 20 * time.Millisecond })
+		mustAdd(t, s, Spec{Name: "stubborn", Start: func(context.Context) error {
+			<-release // ignores ctx
+			return nil
 		}})
+		events := collectEvents(s)
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := runAsync(s, ctx)
+		synctest.Wait()
+
+		start := time.Now()
+		cancel()
+		if err := <-errc; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v, want context.Canceled", err)
+		}
+		if elapsed := time.Since(start); elapsed != 20*time.Millisecond {
+			t.Errorf("Run returned after %s, want the 20ms grace", elapsed)
+		}
+		close(release)
+		synctest.Wait()
+
+		got := events()
+		if countKind(got, EventAbandoned) != 1 {
+			t.Errorf("events = %v, want one EventAbandoned", eventKinds(got, "stubborn"))
+		}
+	})
+}
+
+func TestStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var victimRuns, keepRuns atomic.Int64
+		s := newTestSupervisor(t)
+		mustAdd(t, s,
+			Spec{Name: "keep", Start: func(ctx context.Context) error { keepRuns.Add(1); return blockUntilDone(ctx) }},
+			Spec{Name: "victim", Start: func(ctx context.Context) error { victimRuns.Add(1); return blockUntilDone(ctx) }},
+		)
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := runAsync(s, ctx)
+		synctest.Wait()
+
+		if err := s.Stop(ctx, "victim"); err != nil {
+			t.Fatalf("Stop(victim): %v", err)
+		}
+		synctest.Sleep(settle) // any wrongful restart would have happened by now
+		if got := victimRuns.Load(); got != 1 {
+			t.Errorf("victim ran %d times after Stop, want 1", got)
+		}
+		if err := s.Stop(ctx, "nonexistent"); err == nil {
+			t.Error("Stop of an unknown child succeeded")
+		}
+		cancelled, stop := context.WithCancel(ctx)
+		stop()
+		if err := s.Stop(cancelled, "keep"); !errors.Is(err, context.Canceled) {
+			t.Errorf("Stop with a cancelled ctx = %v, want context.Canceled", err)
+		}
+		cancel()
+		<-errc
+		if err := s.Stop(context.Background(), "keep"); !errors.Is(err, ErrShutdown) {
+			t.Errorf("Stop after Run = %v, want ErrShutdown", err)
+		}
+	})
+}
+
+func TestLiveAdd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var added atomic.Int64
+		s := newTestSupervisor(t)
+		mustAdd(t, s, Spec{Name: "anchor", Start: blockUntilDone})
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := runAsync(s, ctx)
+
+		mustAdd(t, s, Spec{Name: "late", Start: func(ctx context.Context) error { added.Add(1); return blockUntilDone(ctx) }})
+		synctest.Wait()
+		if got := added.Load(); got != 1 {
+			t.Errorf("late child ran %d times, want 1", got)
+		}
+		cancel()
+		<-errc
+		if err := s.Add(Spec{Name: "after", Start: blockUntilDone}); !errors.Is(err, ErrShutdown) {
+			t.Errorf("Add after Run = %v, want ErrShutdown", err)
+		}
+	})
+}
+
+func TestNesting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var leaf atomic.Int64
+		sub := newNamedSupervisor(t, "sub")
+		mustAdd(t, sub, Spec{Name: "leaf", Start: func(ctx context.Context) error { leaf.Add(1); return blockUntilDone(ctx) }})
+		root := newTestSupervisor(t)
+		if err := root.AddSupervisor(sub, Permanent); err != nil {
+			t.Fatalf("AddSupervisor: %v", err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := runAsync(root, ctx)
+		synctest.Wait()
+		if leaf.Load() != 1 {
+			t.Fatalf("leaf ran %d times, want 1", leaf.Load())
+		}
+		cancel()
+		if err := <-errc; !errors.Is(err, context.Canceled) {
+			t.Fatalf("root Run = %v, want context.Canceled", err)
+		}
+	})
+}
+
+func TestNoChildren(t *testing.T) {
+	if err := newTestSupervisor(t).Run(context.Background()); err != nil {
+		t.Fatalf("Run = %v, want nil", err)
+	}
+}
+
+func TestEvents(t *testing.T) {
+	tests := []struct {
+		name        string
+		buffer      int
+		wantDropped bool
+	}{
+		{name: "default buffer keeps everything"},
+		{name: "one slot drops the overflow", buffer: 1, wantDropped: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := newTestSupervisor(t, func(c *Config) { c.EventBuffer = tt.buffer })
+				mustAdd(t, s, Spec{Name: "once", Restart: Temporary, Start: func(context.Context) error { return nil }})
+
+				// Nobody reads until Run has returned: the loop must not block.
+				if err := s.Run(context.Background()); err != nil {
+					t.Fatalf("Run = %v, want nil", err)
+				}
+				var got []EventKind
+				for e := range s.Events() {
+					got = append(got, e.Kind)
+				}
+				dropped := s.Stats().EventsDropped
+				if (dropped > 0) != tt.wantDropped {
+					t.Errorf("dropped = %d, want drops = %v", dropped, tt.wantDropped)
+				}
+				if !tt.wantDropped && len(got) != 3 {
+					t.Errorf("events = %v, want started, exited, stopped", got)
+				}
+			})
+		})
+	}
+}
+
+func TestNoLeaks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSupervisor(t)
+		mustAdd(t, s, Spec{Name: "perm", Start: blockUntilDone})
 		ctx, cancel := context.WithCancel(context.Background())
 		errc := runAsync(s, ctx)
 		synctest.Wait()
 		cancel()
-		<-done
-		if err := <-errc; !errors.Is(err, context.Canceled) {
-			t.Fatalf("Run returned %v, want context.Canceled", err)
-		}
+		<-errc
 	})
-}
-
-func TestStopPreventsRestart(t *testing.T) {
-	var victimRuns, keepRuns atomic.Int64
-	s := New("t", quietOpts(fastBackoff())...)
-	s.Add(Spec{Name: "keep", Restart: Permanent, Start: func(ctx context.Context) error {
-		keepRuns.Add(1)
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-	s.Add(Spec{Name: "victim", Restart: Permanent, Start: func(ctx context.Context) error {
-		victimRuns.Add(1)
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	errc := runAsync(s, ctx)
-	waitFor(t, func() bool { return victimRuns.Load() >= 1 && keepRuns.Load() >= 1 })
-
-	if err := s.Stop("victim"); err != nil {
-		t.Fatalf("Stop(victim): %v", err)
-	}
-	time.Sleep(20 * time.Millisecond) // give any (erroneous) restart a chance
-	if got := victimRuns.Load(); got != 1 {
-		t.Fatalf("victim ran %d times after Stop, want 1 (no restart)", got)
-	}
-	if err := s.Stop("nonexistent"); err == nil {
-		t.Fatal("Stop of unknown child should error")
-	}
-	cancel()
-	if err := <-errc; !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run returned %v, want context.Canceled", err)
-	}
-}
-
-func TestLiveAdd(t *testing.T) {
-	var addedRuns atomic.Int64
-	s := New("t", quietOpts()...)
-	s.Add(Spec{Name: "anchor", Restart: Permanent, Start: func(ctx context.Context) error {
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := runAsync(s, ctx)
-
-	// Add blocks until Run has started, then registers and spawns live.
-	if err := s.Add(Spec{Name: "late", Restart: Permanent, Start: func(ctx context.Context) error {
-		addedRuns.Add(1)
-		<-ctx.Done()
-		return ctx.Err()
-	}}); err != nil {
-		t.Fatalf("live Add: %v", err)
-	}
-	waitFor(t, func() bool { return addedRuns.Load() >= 1 })
-	cancel()
-	if err := <-errc; !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run returned %v, want context.Canceled", err)
-	}
-}
-
-func TestTreeNesting(t *testing.T) {
-	var leafRuns atomic.Int64
-	sub := New("sub", quietOpts()...)
-	sub.Add(Spec{Name: "leaf", Restart: Permanent, Start: func(ctx context.Context) error {
-		leafRuns.Add(1)
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-
-	root := New("root", quietOpts()...)
-	if err := root.AddSupervisor(sub, Permanent); err != nil {
-		t.Fatalf("AddSupervisor: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := runAsync(root, ctx)
-	waitFor(t, func() bool { return leafRuns.Load() >= 1 })
-	cancel()
-	select {
-	case err := <-errc:
-		if !errors.Is(err, context.Canceled) {
-			t.Fatalf("root Run returned %v, want context.Canceled", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("root Run did not cascade-cancel the subtree")
-	}
-}
-
-func TestOneForAllRestartsAll(t *testing.T) {
-	var aRuns, bRuns, cRuns atomic.Int64
-	s := New("t", quietOpts(fastBackoff(), WithStrategy(OneForAll))...)
-	s.Add(Spec{Name: "a", Restart: Permanent, Start: func(ctx context.Context) error {
-		if aRuns.Add(1) == 1 {
-			return errors.New("a boom") // fail once; triggers group restart
-		}
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-	s.Add(Spec{Name: "b", Restart: Permanent, Start: func(ctx context.Context) error {
-		bRuns.Add(1)
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-	s.Add(Spec{Name: "c", Restart: Permanent, Start: func(ctx context.Context) error {
-		cRuns.Add(1)
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := runAsync(s, ctx)
-	// All three must restart (reach a 2nd run) because a's single failure
-	// takes the whole set down under OneForAll.
-	waitFor(t, func() bool {
-		return aRuns.Load() >= 2 && bRuns.Load() >= 2 && cRuns.Load() >= 2
-	})
-	cancel()
-	if err := <-errc; !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run returned %v, want context.Canceled", err)
-	}
-}
-
-func TestRestForOneRestartsSuffix(t *testing.T) {
-	var aRuns, bRuns, cRuns atomic.Int64
-	s := New("t", quietOpts(fastBackoff(), WithStrategy(RestForOne))...)
-	s.Add(Spec{Name: "a", Restart: Permanent, Start: func(ctx context.Context) error {
-		aRuns.Add(1)
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-	s.Add(Spec{Name: "b", Restart: Permanent, Start: func(ctx context.Context) error {
-		if bRuns.Add(1) == 1 {
-			return errors.New("b boom") // fail once
-		}
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-	s.Add(Spec{Name: "c", Restart: Permanent, Start: func(ctx context.Context) error {
-		cRuns.Add(1)
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := runAsync(s, ctx)
-	// b and c (declared at/after b) restart; a (before b) is untouched.
-	waitFor(t, func() bool { return bRuns.Load() >= 2 && cRuns.Load() >= 2 })
-	time.Sleep(20 * time.Millisecond)
-	if got := aRuns.Load(); got != 1 {
-		t.Fatalf("a (declared before the failure) ran %d times, want 1", got)
-	}
-	cancel()
-	if err := <-errc; !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run returned %v, want context.Canceled", err)
-	}
-}
-
-func TestNoChildrenReturnsNil(t *testing.T) {
-	s := New("empty", quietOpts()...)
-	if err := s.Run(context.Background()); err != nil {
-		t.Fatalf("Run returned %v, want nil", err)
-	}
-}
-
-func TestEventStream(t *testing.T) {
-	s := New("t", quietOpts()...)
-	s.Add(Spec{Name: "once", Restart: Temporary, Start: func(context.Context) error {
-		return nil // clean one-shot: started -> exited -> stopped
-	}})
-
-	var mu sync.Mutex
-	var kinds []EventKind
-	consumed := make(chan struct{})
-	go func() {
-		for e := range s.Events() {
-			mu.Lock()
-			kinds = append(kinds, e.Kind)
-			mu.Unlock()
-		}
-		close(consumed)
-	}()
-
-	// Run returns once the temporary child completes (no active children left).
-	if err := s.Run(context.Background()); err != nil {
-		t.Fatalf("Run returned %v, want nil", err)
-	}
-	<-consumed // Events range ends when the stream closes at Run return
-
-	mu.Lock()
-	defer mu.Unlock()
-	if !hasKind(kinds, EventStarted) || !hasKind(kinds, EventStopped) {
-		t.Fatalf("event stream missing started/stopped; got %v", kinds)
-	}
-	if n := s.DroppedEvents(); n != 0 {
-		t.Fatalf("dropped %d events with a 64-deep buffer and 3 events", n)
-	}
-}
-
-func hasKind(ks []EventKind, want EventKind) bool {
-	return slices.Contains(ks, want)
-}
-
-func TestNoLeaks(t *testing.T) {
-	var runs atomic.Int64
-	s := New("t", quietOpts(fastBackoff())...)
-	s.Add(Spec{Name: "perm", Restart: Permanent, Start: func(ctx context.Context) error {
-		runs.Add(1)
-		<-ctx.Done()
-		return ctx.Err()
-	}})
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := runAsync(s, ctx)
-	waitFor(t, func() bool { return runs.Load() >= 1 })
-	cancel()
-	<-errc
 	runtime.GC()
 	AssertNoLeaks(t)
-}
-
-// --- test helpers -----------------------------------------------------------
-
-func quietOpts(extra ...Option) []Option {
-	return append([]Option{WithLogger(quietLogger())}, extra...)
-}
-
-func waitFor(t *testing.T, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(time.Millisecond)
-	}
-	t.Fatal("condition not met within timeout")
-}
-
-// recordHandler is a slog.Handler that records event kinds and error strings.
-type recordHandler struct {
-	mu     sync.Mutex
-	kindsL []string
-	errsL  []string
-}
-
-func (h *recordHandler) Enabled(context.Context, slog.Level) bool { return true }
-func (h *recordHandler) WithAttrs([]slog.Attr) slog.Handler       { return h }
-func (h *recordHandler) WithGroup(string) slog.Handler            { return h }
-
-func (h *recordHandler) Handle(_ context.Context, r slog.Record) error {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	r.Attrs(func(a slog.Attr) bool {
-		switch a.Key {
-		case "event":
-			h.kindsL = append(h.kindsL, a.Value.String())
-		case "error":
-			h.errsL = append(h.errsL, a.Value.String())
-		}
-		return true
-	})
-	return nil
-}
-
-func (h *recordHandler) sawError(substr string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	for _, e := range h.errsL {
-		if contains(e, substr) {
-			return true
-		}
-	}
-	return false
-}
-
-func (h *recordHandler) sawEvent(kind string) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return slices.Contains(h.kindsL, kind)
-}
-
-func (h *recordHandler) errors() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return append([]string(nil), h.errsL...)
-}
-
-func (h *recordHandler) kinds() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return append([]string(nil), h.kindsL...)
-}
-
-func contains(s, substr string) bool {
-	for i := 0; i+len(substr) <= len(s); i++ {
-		if s[i:i+len(substr)] == substr {
-			return true
-		}
-	}
-	return false
 }

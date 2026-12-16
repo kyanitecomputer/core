@@ -21,7 +21,10 @@ func TestTree(t *testing.T) {
 		Transient(namedFunc("net", block)),
 		Temporary(namedFunc("once", func(context.Context) error { return nil })),
 	}
-	op := New(cfg)
+	op, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	want := []struct {
 		name    string

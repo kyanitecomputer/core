@@ -5,22 +5,23 @@ package supervise
 
 import (
 	"context"
+	"errors"
 	"testing"
+	"testing/synctest"
 )
 
-func blockUntilDone(ctx context.Context) error {
-	<-ctx.Done()
-	return nil
-}
-
 func TestSnapshotBeforeRun(t *testing.T) {
-	sub := New("net", quietOpts()...)
-	sub.Add(Spec{Name: "dhcp", Start: blockUntilDone})
+	sub := newNamedSupervisor(t, "net")
+	mustAdd(t, sub, Spec{Name: "dhcp", Start: blockUntilDone})
 
-	s := New("root", quietOpts(WithStrategy(OneForAll))...)
-	s.Add(Spec{Name: "console", Start: blockUntilDone, Restart: Permanent})
-	s.Add(Spec{Name: "boot", Start: blockUntilDone, Restart: Temporary, Critical: true})
-	s.AddSupervisor(sub, Transient)
+	s := newNamedSupervisor(t, "root", func(c *Config) { c.Strategy = OneForAll })
+	mustAdd(t, s,
+		Spec{Name: "console", Start: blockUntilDone, Restart: Permanent},
+		Spec{Name: "boot", Start: blockUntilDone, Restart: Temporary, Critical: true},
+	)
+	if err := s.AddSupervisor(sub, Transient); err != nil {
+		t.Fatal(err)
+	}
 
 	got := s.Snapshot()
 	if got.Name != "root" || got.Strategy != OneForAll || got.Running {
@@ -54,56 +55,54 @@ func TestSnapshotBeforeRun(t *testing.T) {
 }
 
 func TestSnapshotRunningAndFinal(t *testing.T) {
-	sub := New("net", quietOpts()...)
-	sub.Add(Spec{Name: "dhcp", Start: blockUntilDone})
+	synctest.Test(t, func(t *testing.T) {
+		sub := newNamedSupervisor(t, "net")
+		mustAdd(t, sub, Spec{Name: "dhcp", Start: blockUntilDone})
 
-	s := New("root", quietOpts()...)
-	ready := make(chan struct{})
-	s.Add(Spec{Name: "console", Start: func(ctx context.Context) error {
-		close(ready)
-		return blockUntilDone(ctx)
-	}})
-	s.Add(Spec{Name: "once", Restart: Temporary, Start: func(context.Context) error { return nil }})
-	s.AddSupervisor(sub, Permanent)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	errc := runAsync(s, ctx)
-
-	<-ready
-	// "once" may already have finished; every other child is blocked, so the
-	// tree is stable apart from it.
-	got := s.Snapshot()
-	if !got.Running {
-		t.Fatalf("tree not running: %+v", got)
-	}
-	if c := got.Children[0]; c.Name != "console" || c.State != StateRunning || c.Starts != 1 {
-		t.Errorf("console = %+v", c)
-	}
-	if st := got.Children[1].State; st != StateRunning && st != StateDone {
-		t.Errorf("once state = %v", st)
-	}
-	// The subtree is read from the child supervisor, which may not have
-	// started its loop yet.
-	if n := got.Children[2].Sub; n == nil || len(n.Children) != 1 {
-		t.Fatalf("subtree = %+v", n)
-	}
-
-	cancel()
-	if err := <-errc; err != context.Canceled {
-		t.Fatalf("Run = %v", err)
-	}
-	final := s.Snapshot()
-	if final.Running {
-		t.Fatal("final tree still running")
-	}
-	for _, c := range final.Children {
-		if c.State != StateDone {
-			t.Errorf("final %s state = %v, want done", c.Name, c.State)
+		s := newNamedSupervisor(t, "root")
+		mustAdd(t, s,
+			Spec{Name: "console", Start: blockUntilDone},
+			Spec{Name: "once", Restart: Temporary, Start: func(context.Context) error { return nil }},
+		)
+		if err := s.AddSupervisor(sub, Permanent); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if final.Children[1].Starts != 1 {
-		t.Errorf("once starts = %d, want 1", final.Children[1].Starts)
-	}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := runAsync(s, ctx)
+		synctest.Wait()
+
+		got := s.Snapshot()
+		if !got.Running {
+			t.Fatalf("tree not running: %+v", got)
+		}
+		want := []struct {
+			name  string
+			state State
+		}{{"console", StateRunning}, {"once", StateDone}, {"net", StateRunning}}
+		for i, w := range want {
+			if c := got.Children[i]; c.Name != w.name || c.State != w.state || c.Starts != 1 {
+				t.Errorf("child %d = %+v, want %s %v started once", i, c, w.name, w.state)
+			}
+		}
+		if n := got.Children[2].Sub; n == nil || !n.Running || len(n.Children) != 1 {
+			t.Fatalf("subtree = %+v", n)
+		}
+
+		cancel()
+		if err := <-errc; !errors.Is(err, context.Canceled) {
+			t.Fatalf("Run = %v", err)
+		}
+		final := s.Snapshot()
+		if final.Running {
+			t.Fatal("final tree still running")
+		}
+		for _, c := range final.Children {
+			if c.State != StateDone {
+				t.Errorf("final %s state = %v, want done", c.Name, c.State)
+			}
+		}
+	})
 }
 
 func TestStateString(t *testing.T) {

@@ -24,11 +24,16 @@
 //	cfg.Name = "vein"
 //	cfg.MemoryLimit = 192 * 1024 * 1024
 //	cfg.Services = svcs
-//	err := operator.New(cfg).Run(context.Background())
+//	op, err := operator.New(cfg)
+//	if err != nil {
+//		panic(err)
+//	}
+//	err = op.Run(context.Background())
 package operator
 
 import (
 	"context"
+	"fmt"
 	"runtime/debug"
 
 	"src.kyanite.computer/core/service"
@@ -122,25 +127,34 @@ type Operator struct {
 }
 
 // New returns an Operator configured by cfg. Unset fields are filled from
-// [DefaultConfig].
+// [DefaultConfig]. It fails if the supervisor configuration or a service is
+// invalid.
 //
 // The supervision tree is assembled here, so [Operator.Tree] can describe the
 // services before Run starts them. The supervisor logs through slog.Default()
 // as set at this point, so initialise telemetry before calling New.
-func New(cfg Config) *Operator {
+func New(cfg Config) (*Operator, error) {
 	cfg.normalize()
-	sup := supervise.New(cfg.Name, supervise.WithDefaultBackoff(cfg.Backoff))
+	supCfg := supervise.DefaultConfig()
+	supCfg.DefaultBackoff = cfg.Backoff
+	sup, err := supervise.New(cfg.Name, supCfg)
+	if err != nil {
+		return nil, fmt.Errorf("operator %s: %w", cfg.Name, err)
+	}
 	for _, s := range cfg.Services {
 		if s.Service == nil {
 			continue
 		}
-		sup.Add(supervise.Spec{
+		err := sup.Add(supervise.Spec{
 			Name:    s.Service.Name(),
 			Start:   s.Service.Start,
 			Restart: s.Restart,
 		})
+		if err != nil {
+			return nil, fmt.Errorf("operator %s: %w", cfg.Name, err)
+		}
 	}
-	return &Operator{cfg: cfg, sup: sup}
+	return &Operator{cfg: cfg, sup: sup}, nil
 }
 
 // Name returns the operator's configured name.

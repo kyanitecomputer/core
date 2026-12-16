@@ -30,6 +30,10 @@ type Spec struct {
 	// Critical, when true, escalates (fails the supervisor) if this child is
 	// abandoned, instead of merely logging it.
 	Critical bool
+	// PanicOnFault makes memory faults in Start (bad unsafe or MMIO pointers)
+	// recoverable panics via debug.SetPanicOnFault, so the guard contains
+	// them. Best effort: faults inside the runtime stay fatal.
+	PanicOnFault bool
 
 	sub *Supervisor // set by AddSupervisor, for Snapshot
 }

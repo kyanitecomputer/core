@@ -154,7 +154,7 @@ func (s *Supervisor) snapshot() Tree {
 // treeLocked describes the registered specs of a supervisor that has not
 // started. The caller holds s.mu.
 func (s *Supervisor) treeLocked() Tree {
-	t := Tree{Name: s.name, Strategy: s.strategy, Children: make([]ChildInfo, len(s.specs))}
+	t := Tree{Name: s.name, Strategy: s.cfg.Strategy, Children: make([]ChildInfo, len(s.specs))}
 	for i, sp := range s.specs {
 		t.Children[i] = ChildInfo{Name: sp.Name, Restart: sp.Restart, Critical: sp.Critical, sub: sp.sub}
 	}
@@ -163,7 +163,7 @@ func (s *Supervisor) treeLocked() Tree {
 
 // loopTree describes the live children. Called only from the run loop.
 func (s *Supervisor) loopTree(running bool) Tree {
-	t := Tree{Name: s.name, Strategy: s.strategy, Running: running, Children: make([]ChildInfo, 0, len(s.order))}
+	t := Tree{Name: s.name, Strategy: s.cfg.Strategy, Running: running, Children: make([]ChildInfo, 0, len(s.order))}
 	for _, id := range s.order {
 		c := s.children[id]
 		t.Children = append(t.Children, ChildInfo{
