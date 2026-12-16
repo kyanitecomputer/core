@@ -60,7 +60,7 @@ func TestRestartPolicy(t *testing.T) {
 
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				errc := runAsync(s, ctx)
+				errc := runAsync(ctx, s)
 				synctest.Sleep(settle)
 				if !tt.finishes {
 					cancel()
@@ -119,7 +119,7 @@ func TestGracefulShutdown(t *testing.T) {
 		mustAdd(t, s, Spec{Name: "a", Start: blockUntilDone}, Spec{Name: "b", Start: blockUntilDone})
 		ctx, cancel := context.WithCancel(context.Background())
 		start := time.Now()
-		errc := runAsync(s, ctx)
+		errc := runAsync(ctx, s)
 		synctest.Wait()
 		cancel()
 		if err := <-errc; !errors.Is(err, context.Canceled) {
@@ -158,7 +158,7 @@ func TestStrategy(t *testing.T) {
 					}})
 				}
 				ctx, cancel := context.WithCancel(context.Background())
-				errc := runAsync(s, ctx)
+				errc := runAsync(ctx, s)
 				synctest.Sleep(settle)
 				cancel()
 				<-errc
@@ -200,7 +200,7 @@ func TestIntensity(t *testing.T) {
 					return errBoom
 				}})
 				ctx, cancel := context.WithCancel(context.Background())
-				errc := runAsync(s, ctx)
+				errc := runAsync(ctx, s)
 				synctest.Sleep(settle)
 				if !tt.wantError {
 					cancel()
@@ -234,7 +234,7 @@ func TestAbandonmentAtShutdown(t *testing.T) {
 				}})
 				events := collectEvents(s)
 				ctx, cancel := context.WithCancel(context.Background())
-				errc := runAsync(s, ctx)
+				errc := runAsync(ctx, s)
 				synctest.Wait()
 
 				start := time.Now()
@@ -271,7 +271,7 @@ func TestStop(t *testing.T) {
 			Spec{Name: "victim", Start: func(ctx context.Context) error { victimRuns.Add(1); return blockUntilDone(ctx) }},
 		)
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(s, ctx)
+		errc := runAsync(ctx, s)
 		synctest.Wait()
 
 		if err := s.Stop(ctx, "victim"); err != nil {
@@ -303,7 +303,7 @@ func TestLiveAdd(t *testing.T) {
 		s := newTestSupervisor(t)
 		mustAdd(t, s, Spec{Name: "anchor", Start: blockUntilDone})
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(s, ctx)
+		errc := runAsync(ctx, s)
 
 		mustAdd(t, s, Spec{Name: "late", Start: func(ctx context.Context) error { added.Add(1); return blockUntilDone(ctx) }})
 		synctest.Wait()
@@ -328,7 +328,7 @@ func TestNesting(t *testing.T) {
 			t.Fatalf("AddSupervisor: %v", err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(root, ctx)
+		errc := runAsync(ctx, root)
 		synctest.Wait()
 		if leaf.Load() != 1 {
 			t.Fatalf("leaf ran %d times, want 1", leaf.Load())
@@ -386,7 +386,7 @@ func TestNoLeaks(t *testing.T) {
 		s := newTestSupervisor(t)
 		mustAdd(t, s, Spec{Name: "perm", Start: blockUntilDone})
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(s, ctx)
+		errc := runAsync(ctx, s)
 		synctest.Wait()
 		cancel()
 		<-errc
@@ -478,7 +478,7 @@ func TestCancelCause(t *testing.T) {
 				)
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				errc := runAsync(s, ctx)
+				errc := runAsync(ctx, s)
 				synctest.Wait()
 				tt.trigger(t, s, cancel)
 				synctest.Sleep(settle)
@@ -510,7 +510,7 @@ func TestLabels(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(root, ctx)
+		errc := runAsync(ctx, root)
 		synctest.Wait()
 		cancel()
 		<-errc
@@ -529,7 +529,7 @@ func TestStatsLive(t *testing.T) {
 			Spec{Name: "stubborn", Start: func(context.Context) error { <-release; return nil }},
 		)
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(s, ctx)
+		errc := runAsync(ctx, s)
 		synctest.Wait()
 		if got := s.Stats().Live; got != 2 {
 			t.Errorf("Live while running = %d, want 2", got)
@@ -552,7 +552,7 @@ func TestRunTwice(t *testing.T) {
 		s := newTestSupervisor(t)
 		mustAdd(t, s, Spec{Name: "c", Start: blockUntilDone})
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(s, ctx)
+		errc := runAsync(ctx, s)
 		synctest.Wait()
 		if err := s.Run(context.Background()); !errors.Is(err, ErrStarted) {
 			t.Errorf("Run while running = %v, want ErrStarted", err)
@@ -576,7 +576,7 @@ func TestNestedRestart(t *testing.T) {
 		}
 		events := collectEvents(root)
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(root, ctx)
+		errc := runAsync(ctx, root)
 		synctest.Sleep(settle)
 		cancel()
 		if err := <-errc; !errors.Is(err, context.Canceled) {
@@ -616,7 +616,7 @@ func TestLogger(t *testing.T) {
 				return errBoom
 			}})
 			ctx, cancel := context.WithCancel(context.Background())
-			errc := runAsync(s, ctx)
+			errc := runAsync(ctx, s)
 			synctest.Sleep(settle)
 			if got := runs.Load(); got != 21 {
 				t.Errorf("runs = %d, want 21 while the handler is blocked", got)
@@ -695,7 +695,7 @@ func TestLiveAddSurvivesRerun(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		errc := runAsync(root, ctx)
+		errc := runAsync(ctx, root)
 		synctest.Wait()
 		// Added while sub runs, so only Add through the loop can record it.
 		mustAdd(t, sub, Spec{Name: "live", Start: func(ctx context.Context) error { liveRuns.Add(1); return blockUntilDone(ctx) }})

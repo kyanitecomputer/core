@@ -201,7 +201,7 @@ type result struct {
 }
 
 // callAsync makes a Login call on a goroutine and returns its outcome channel.
-func callAsync(client schemav1connect.AuthServiceClient, ctx context.Context, username string) <-chan result {
+func callAsync(ctx context.Context, client schemav1connect.AuthServiceClient, username string) <-chan result {
 	ch := make(chan result, 1)
 	go func() {
 		resp, err := client.Login(ctx, &v1.LoginRequest{Username: username})

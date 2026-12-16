@@ -53,7 +53,7 @@ type stopCommand struct {
 func (addCommand) isCommand()  {}
 func (stopCommand) isCommand() {}
 
-func newLoop(s *Supervisor, parent context.Context) *loop {
+func newLoop(parent context.Context, s *Supervisor) *loop {
 	l := &loop{
 		sup:      s,
 		cfg:      s.cfg,

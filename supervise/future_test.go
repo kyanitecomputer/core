@@ -41,7 +41,7 @@ func TestSpawn(t *testing.T) {
 				s := newTestSupervisor(t)
 				mustAdd(t, s, Spec{Name: "anchor", Start: blockUntilDone})
 				ctx, cancel := context.WithCancel(context.Background())
-				errc := runAsync(s, ctx)
+				errc := runAsync(ctx, s)
 				synctest.Wait()
 
 				got, err := s.Spawn("work", tt.fn).Wait(ctx)
@@ -76,7 +76,7 @@ func TestSpawnLifetime(t *testing.T) {
 			s := newTestSupervisor(t)
 			mustAdd(t, s, Spec{Name: "anchor", Start: blockUntilDone})
 			ctx, cancel := context.WithCancel(context.Background())
-			errc := runAsync(s, ctx)
+			errc := runAsync(ctx, s)
 			synctest.Wait()
 
 			f := s.Spawn("work", func(ctx context.Context) (struct{}, error) {
@@ -102,7 +102,7 @@ func TestSpawnLifetime(t *testing.T) {
 			s := newTestSupervisor(t)
 			mustAdd(t, s, Spec{Name: "anchor", Start: blockUntilDone})
 			ctx, cancel := context.WithCancel(context.Background())
-			errc := runAsync(s, ctx)
+			errc := runAsync(ctx, s)
 			synctest.Wait()
 
 			f := s.Spawn("work", func(ctx context.Context) (int, error) { <-ctx.Done(); return 0, nil })
