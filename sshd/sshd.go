@@ -155,7 +155,7 @@ func (s *Server) handleConn(c net.Conn) {
 	// ShellFunc call builds its own shell instance (no shared state).
 	for newChan := range chans {
 		if newChan.ChannelType() != "session" {
-			newChan.Reject(gossh.UnknownChannelType, "unsupported channel type")
+			_ = newChan.Reject(gossh.UnknownChannelType, "unsupported channel type")
 			continue
 		}
 		ch, requests, err := newChan.Accept()
@@ -172,7 +172,7 @@ func (s *Server) handleConn(c net.Conn) {
 func (s *Server) handleSession(ch gossh.Channel, reqs <-chan *gossh.Request) {
 	defer ch.Close()
 
-	shellStarted := false
+	// Reply errors are ignored: a dead connection also closes reqs.
 	for req := range reqs {
 		switch req.Type {
 		case "pty-req":
@@ -180,41 +180,35 @@ func (s *Server) handleSession(ch gossh.Channel, reqs <-chan *gossh.Request) {
 			// We don't actually set up a PTY — the shell does its own VT100
 			// handling — but we must reply true so the client continues.
 			if req.WantReply {
-				req.Reply(true, nil)
+				_ = req.Reply(true, nil)
 			}
 
 		case "shell":
 			if req.WantReply {
-				req.Reply(true, nil)
+				_ = req.Reply(true, nil)
 			}
-			if !shellStarted {
-				shellStarted = true
-				// Run the shell; this blocks until the session ends.
-				s.shellFn(ch)
-			}
+			// Run the shell; this blocks until the session ends.
+			s.shellFn(ch)
 			return
 
 		case "exec":
 			// Run a command directly (non-interactive).  For now route exec
 			// through the shell too (the user sees output but no prompt).
 			if req.WantReply {
-				req.Reply(true, nil)
+				_ = req.Reply(true, nil)
 			}
-			if !shellStarted {
-				shellStarted = true
-				s.shellFn(ch)
-			}
+			s.shellFn(ch)
 			return
 
 		case "window-change":
 			// Terminal resize — ignore; our shell has no concept of width.
 			if req.WantReply {
-				req.Reply(false, nil)
+				_ = req.Reply(false, nil)
 			}
 
 		default:
 			if req.WantReply {
-				req.Reply(false, nil)
+				_ = req.Reply(false, nil)
 			}
 		}
 	}
