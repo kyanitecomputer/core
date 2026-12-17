@@ -28,6 +28,7 @@ go get src.kyanite.computer/core
 | `supervise` | Actor-model supervision tree (OneForOne/OneForAll/RestForOne, live add/stop, hold or replace for children that ignore cancellation) |
 | `service` | Supervised-service contract |
 | `operator` | Assembles the device microkernel on top of `supervise` |
+| `watchdog` | Feeds a hardware watchdog only while the supervisor's root loop is alive |
 | `bus` | Auth-aware managed NATS connection, micro-service helpers, JetStream streams |
 | `bus/natsrpc` | Unary ConnectRPC over NATS: serve a `connect.Server` on the bus, and a client transport for generated clients |
 | `natscore` | Embedded NATS core configuration |

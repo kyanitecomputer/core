@@ -192,3 +192,37 @@ func TestServiceSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestTicksAndStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := quietConfig()
+		cfg.Supervise.Heartbeat = time.Second
+		cfg.Services = []Service{PermanentFunc("idle", func(ctx context.Context) error { <-ctx.Done(); return nil })}
+		op, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() { done <- op.Run(ctx) }()
+		synctest.Wait()
+
+		before := op.Ticks()
+		synctest.Sleep(5 * time.Second)
+		if op.Ticks() <= before {
+			t.Error("Ticks did not advance on an idle operator")
+		}
+		if err := op.Stall(ctx, 10*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		stalled := op.Ticks()
+		synctest.Sleep(5 * time.Second)
+		if op.Ticks() != stalled {
+			t.Error("Ticks advanced during a stall")
+		}
+
+		cancel()
+		<-done
+	})
+}
