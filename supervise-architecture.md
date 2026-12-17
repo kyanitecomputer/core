@@ -17,8 +17,8 @@ the process.
   loop is contained by the parent's guard; a bug in the root loop propagates to the caller of `Run`.
   A nested supervisor can run again after its `Run` returned, which is how a parent restarts it.
 - One `go` statement in the package (`(*shared).guard`). Children, futures and the logger all start
-  there. `cmd/gostmt` rejects `go` statements and `time.AfterFunc`/`context.AfterFunc` anywhere else
-  in first-party code.
+  there. `gostmt` (`tools/cmd/gostmt` in kyanitecomputer/.github) rejects `go` statements and
+  `time.AfterFunc`/`context.AfterFunc` anywhere else in first-party code.
 - No user code runs on the loop. `Start` runs in the child's goroutine. Events leave through a
   bounded channel with a non-blocking send, and `Config.Logger` is called from a guarded goroutine
   of the root.

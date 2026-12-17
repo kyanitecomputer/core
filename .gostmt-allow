@@ -1,4 +1,4 @@
-# Goroutine starts outside supervise that gostmt accepts (see cmd/gostmt).
+# Goroutine starts outside supervise that gostmt accepts (see tools/cmd/gostmt in kyanitecomputer/.github).
 # Everything but the guard is debt for the supervise rework.
 supervise/guard.go  (*shared).guard              # the guard
 natscore/server.go  Start

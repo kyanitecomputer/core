@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
 #
 # Advisory only. CI enforces the mechanical comment rules (golangci-lint,
-# cmd/commentcheck); CodeRabbit looks for what a tool cannot: comments that no
+# commentcheck); CodeRabbit looks for what a tool cannot: comments that no
 # longer match the code. An organization-wide version needs a repository named
 # coderabbit; until there is one, other repositories can copy this file.
 inheritance: true
