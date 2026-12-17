@@ -28,6 +28,7 @@ type loop struct {
 	cmdCh  chan command
 	timer  *time.Timer
 	rng    *rand.Rand
+	beat   time.Time // when an idle root loop records its next beat
 
 	children map[childID]*child
 	order    []childID
@@ -86,6 +87,7 @@ func (l *loop) run(parent context.Context) {
 	defer l.timer.Stop()
 	parentDone, ctxDone := parent.Done(), l.ctx.Done()
 	for l.active > 0 {
+		l.tick()
 		l.rearm()
 		select {
 		case m := <-l.exitCh:
@@ -101,6 +103,19 @@ func (l *loop) run(parent context.Context) {
 			l.beginShutdown()
 			ctxDone = nil
 		}
+	}
+}
+
+// tick records that the root loop is alive. It stops once the supervisor has
+// failed: a tree that is shutting down is no longer healthy, and a watchdog
+// should see that at once instead of when the loop finally returns.
+func (l *loop) tick() {
+	if l.sh.owner != l.sup || l.failure != nil {
+		return
+	}
+	l.sh.ticks.Add(1)
+	if l.cfg.Heartbeat > 0 {
+		l.beat = time.Now().Add(l.cfg.Heartbeat)
 	}
 }
 
@@ -369,6 +384,9 @@ func (l *loop) handleCommand(c command) {
 		cmd.reply <- nil
 	case snapshotCommand:
 		cmd.reply <- l.tree(true)
+	case stallCommand:
+		cmd.reply <- struct{}{}
+		cmd.stall()
 	}
 }
 
@@ -507,7 +525,7 @@ func (l *loop) beginShutdown() {
 }
 
 // rearm resets the single owned timer to the earliest pending deadline
-// (respawn, grace or hold) across all children, or stops it if none is pending.
+// (respawn, grace, hold or heartbeat), or stops it if none is pending.
 func (l *loop) rearm() {
 	var earliest time.Time
 	found := false
@@ -520,6 +538,10 @@ func (l *loop) rearm() {
 			earliest = c.deadline
 			found = true
 		}
+	}
+	if !l.beat.IsZero() && l.failure == nil && (!found || l.beat.Before(earliest)) {
+		earliest = l.beat
+		found = true
 	}
 	if !found {
 		l.timer.Stop()

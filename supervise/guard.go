@@ -21,6 +21,7 @@ type shared struct {
 	live     atomic.Int64
 	restarts atomic.Uint64
 	dropped  atomic.Uint64
+	ticks    atomic.Uint64 // root loop iterations, see Supervisor.Ticks
 }
 
 // exitMsg is sent by a guard to the supervisor loop when a child returns,
