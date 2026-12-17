@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 )
@@ -73,8 +74,10 @@ func (s *Supervisor) Name() string { return s.name }
 // Add registers a child specification. Called while the supervisor is not
 // running it joins the initial set. Called after Run has started it registers
 // the child live through the loop and starts it at once. An invalid Spec is
-// rejected with an error wrapping [ErrInvalidSpec]; a root supervisor whose
-// Run has returned rejects everything with [ErrShutdown].
+// rejected with an error wrapping [ErrInvalidSpec], and one whose name a
+// previously added child already has with an error wrapping
+// [ErrDuplicateChild]. A root supervisor whose Run has returned rejects
+// everything with [ErrShutdown].
 func (s *Supervisor) Add(spec Spec) error {
 	if err := spec.validate(); err != nil {
 		return err
@@ -85,6 +88,9 @@ func (s *Supervisor) Add(spec Spec) error {
 		defer s.mu.Unlock()
 		if s.ran && s.shared.owner == s {
 			return ErrShutdown
+		}
+		if slices.ContainsFunc(s.specs, func(sp Spec) bool { return sp.Name == spec.Name }) {
+			return duplicateChild(spec.Name)
 		}
 		s.specs = append(s.specs, spec)
 		return nil
@@ -120,6 +126,10 @@ func (s *Supervisor) adopt(sh *shared, path string) {
 			sub.adopt(sh, s.path)
 		}
 	}
+}
+
+func duplicateChild(name string) error {
+	return fmt.Errorf("%w: %q", ErrDuplicateChild, name)
 }
 
 // Stop cancels the named child and prevents it from restarting. It waits for

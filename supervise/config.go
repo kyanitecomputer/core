@@ -25,6 +25,10 @@ var ErrInvalidConfig = errors.New("supervise: invalid config")
 // that cannot be supervised.
 var ErrInvalidSpec = errors.New("supervise: invalid spec")
 
+// ErrDuplicateChild is wrapped by the error [Supervisor.Add] returns for a Spec
+// whose name another child of the supervisor already has.
+var ErrDuplicateChild = errors.New("supervise: duplicate child name")
+
 // Config describes a [Supervisor]. Start from [DefaultConfig], change what the
 // platform needs and pass it to [New], which calls [Config.Normalize].
 type Config struct {

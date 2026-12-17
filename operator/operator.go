@@ -139,7 +139,8 @@ type Operator struct {
 
 // New returns an Operator configured by cfg. An empty Name becomes
 // [DefaultName] and zero fields of [Config.Supervise] take the supervise
-// defaults. It fails if the supervisor configuration or a service is invalid.
+// defaults. It fails if the supervisor configuration or a service is invalid,
+// or if two services have the same name ([supervise.ErrDuplicateChild]).
 //
 // The supervision tree is assembled here, so [Operator.Tree] can describe the
 // services before Run starts them.

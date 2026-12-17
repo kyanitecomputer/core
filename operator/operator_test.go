@@ -110,6 +110,10 @@ func TestNewValidates(t *testing.T) {
 		{name: "bad shutdown", mod: func(c *Config) {
 			c.Services = []Service{{Service: namedFunc("x", nil), Shutdown: -1}}
 		}, wantErr: supervise.ErrInvalidSpec},
+		{name: "duplicate service name", mod: func(c *Config) {
+			run := func(context.Context) error { return nil }
+			c.Services = []Service{Temporary(namedFunc("x", run)), Temporary(namedFunc("x", run))}
+		}, wantErr: supervise.ErrDuplicateChild},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

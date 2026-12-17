@@ -351,6 +351,10 @@ func (l *loop) handleCommand(c command) {
 			cmd.reply <- ErrShutdown
 			return
 		}
+		if l.hasChild(cmd.spec.Name) {
+			cmd.reply <- duplicateChild(cmd.spec.Name)
+			return
+		}
 		l.spawn(l.createChild(cmd.spec))
 		l.active++
 		l.sup.persist(cmd.spec)
@@ -368,7 +372,18 @@ func (l *loop) handleCommand(c command) {
 	}
 }
 
-// findActive returns the first active child with the given name, or nil.
+// hasChild reports whether a child, active or finished, has the given name.
+func (l *loop) hasChild(name string) bool {
+	for _, c := range l.children {
+		if c.spec.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// findActive returns the active child with the given name, or nil. Names are
+// unique, so there is at most one.
 func (l *loop) findActive(name string) *child {
 	for _, id := range l.order {
 		c := l.children[id]
