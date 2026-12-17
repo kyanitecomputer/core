@@ -117,6 +117,12 @@ that is a nested supervisor covers the time its subtree needs to stop.
 `Run` returns the `*AbandonedError`. That error, and `EventHoldExpired`, are what a platform uses to
 stop feeding its hardware watchdog (layer 4).
 
+The watchdog also needs to know that the loop itself is alive. `Supervisor.Ticks` counts the root
+loop's iterations, and `Config.Heartbeat` makes an idle loop wake and count at least once per
+heartbeat. A failed tree stops ticking at once, which is how a feeder sees `EventHoldExpired` and
+`*IntensityError` without consuming the event stream. `core/watchdog` feeds the hardware only while
+the count advances. `Supervisor.Stall` blocks the loop on purpose, to test exactly that.
+
 ## 6. Restart engine
 
 Policies (`Permanent`, `Transient`, `Temporary`), strategies (`OneForOne`, `OneForAll`,
@@ -198,7 +204,7 @@ trees through random failures and checks that a Hold slot never has two incarnat
 - `All`, `Race` and `Replicate` combinators.
 - The `runtime.AddCleanup` tripwire for dropped futures.
 - A min-heap of deadlines: the loop scans its children, which is fine for dozens.
-- A root loop tick for watchdog gating, and the crash record. The hooks are `EventHoldExpired` and
-  the error returned by `Run`.
+- A heartbeat per nested supervisor: only the root's loop ticks, so a stalled nested loop is seen
+  through its parent's guard and restart handling, not by the watchdog.
 - `Backoff`, `Intensity` and the strategy are per supervisor and child, not changeable while
   running.

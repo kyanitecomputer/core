@@ -35,6 +35,7 @@ func TestConfigNormalize(t *testing.T) {
 		{name: "unknown strategy", cfg: Config{Strategy: 9}, wantErr: ErrInvalidConfig},
 		{name: "negative shutdown", cfg: Config{DefaultShutdown: -1}, wantErr: ErrInvalidConfig},
 		{name: "negative event buffer", cfg: Config{EventBuffer: -1}, wantErr: ErrInvalidConfig},
+		{name: "negative heartbeat", cfg: Config{Heartbeat: -1}, wantErr: ErrInvalidConfig},
 		{name: "intensity without a window", cfg: Config{Intensity: Intensity{MaxRestarts: 1}}, wantErr: ErrInvalidConfig},
 		{name: "negative intensity", cfg: Config{Intensity: Intensity{MaxRestarts: -1, Window: 1}}, wantErr: ErrInvalidConfig},
 		{name: "zero backoff base", cfg: Config{DefaultBackoff: Backoff{Cap: time.Second}}, wantErr: ErrInvalidConfig},

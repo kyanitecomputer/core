@@ -45,6 +45,11 @@ type Config struct {
 	// EventBuffer is the capacity of the [Supervisor.Events] stream. Zero means
 	// [DefaultEventBuffer].
 	EventBuffer int
+	// Heartbeat is how long the root loop may sit idle before it records a
+	// beat anyway, so that [Supervisor.Ticks] advances for as long as the loop
+	// runs. Zero disables the timer; Ticks then only counts loop iterations.
+	// Only the root supervisor's value is used.
+	Heartbeat time.Duration
 	// Logger receives every lifecycle event. Nil disables logging.
 	Logger *slog.Logger
 	// Seed seeds the backoff jitter. Zero picks a random seed; tests set it to
@@ -83,6 +88,8 @@ func (c *Config) Normalize() error {
 		return fmt.Errorf("%w: negative default shutdown %s", ErrInvalidConfig, c.DefaultShutdown)
 	case c.EventBuffer < 0:
 		return fmt.Errorf("%w: negative event buffer %d", ErrInvalidConfig, c.EventBuffer)
+	case c.Heartbeat < 0:
+		return fmt.Errorf("%w: negative heartbeat %s", ErrInvalidConfig, c.Heartbeat)
 	}
 	if err := c.Intensity.validate(); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
