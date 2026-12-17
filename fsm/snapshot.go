@@ -13,8 +13,8 @@ import (
 // generic event type E is not serializable by the library. The fire path never
 // touches storage; the owner decides when to Snapshot and persist.
 type Snapshot[S ~uint8] struct {
-	// Version is a stable hash of the compiled topology. Restore fails on a
-	// mismatch so a firmware update that changes the machine cannot silently
+	// Version is a stable hash of the compiled topology and its guard names.
+	// Restore fails on a mismatch so a firmware update that changes the machine cannot silently
 	// resume into a state that no longer means the same thing.
 	Version uint32
 	// State is the current leaf state.
@@ -76,16 +76,20 @@ func (i *Instance[S, T, E]) Restore(s Snapshot[S]) error {
 }
 
 // computeVersion hashes the compiled topology into a stable 32-bit value. It
-// covers structure only (states, triggers, transition kinds/targets/guard
-// counts, hierarchy, deferrals, timeouts). Function values are never hashed
-// because the compiler may merge identical closures, but a topology change —
-// the case that makes a restore unsafe — always changes the result.
+// covers structure (states, triggers, transition kinds and targets, hierarchy,
+// deferrals, timeouts) and the guard names in declaration order. Function
+// values are never hashed because the compiler may merge identical closures;
+// the names stand in for them, so a changed guard has to be renamed to be seen.
 func (c *Config[S, T, E]) computeVersion() uint32 {
 	h := fnv.New32a()
 	var buf [8]byte
 	wr := func(v uint64) {
 		binary.LittleEndian.PutUint64(buf[:], v)
 		_, _ = h.Write(buf[:])
+	}
+	wrString := func(s string) {
+		wr(uint64(len(s))) // keeps ("ab","c") apart from ("a","bc")
+		_, _ = h.Write([]byte(s))
 	}
 
 	wr(uint64(c.initial))
@@ -110,6 +114,9 @@ func (c *Config[S, T, E]) computeVersion() uint32 {
 				wr(uint64(cand.kind))
 				wr(uint64(cand.dst))
 				wr(uint64(len(cand.guards)))
+				for _, g := range cand.guards {
+					wrString(g.Name)
+				}
 			}
 		}
 	}

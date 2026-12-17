@@ -202,8 +202,8 @@ func (m *Machine[S, T, E]) Restore(s Snapshot[S]) error // ErrSnapshotVersion, E
 
 - Fire path never touches storage. The owner decides when to persist (post-transition hook →
   write-through to Scree / NVRAM / JetStream KV).
-- `Version` is a stable hash of the compiled table, so a firmware update that changes the FSM
-  topology cannot silently restore into a state that no longer means the same thing —
+- `Version` is a stable hash of the compiled table and the guard names, so a firmware update that
+  changes the FSM topology cannot silently restore into a state that no longer means the same thing —
   restoration failure is explicit and the owner picks a migration state.
 - Composes with `supervise` restarts: a `Transient` child restores its snapshot in its own
   startup, giving crash-restart-resume without the FSM library knowing about supervisors at all.
@@ -318,4 +318,4 @@ Vein control plane alike.
    both.
 5. Function values. Go 1.27 may merge identical closures, so `Build` and the snapshot version
    never compare, deduplicate or hash guards or actions. Guard order is declaration order and the
-   version covers the table contents only.
+   version covers the table contents and the guard names, which stand in for the functions.
