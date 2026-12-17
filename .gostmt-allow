@@ -4,5 +4,5 @@ supervise/guard.go  (*shared).guard              # the guard
 natscore/server.go  Start
 sshd/sshd.go        (*Server).ListenAndServe
 sshd/sshd.go        (*Server).handleConn
-webui/tls.go        ListenAndServeTLS
+webui/tls.go        serveTLS
 webui/webui.go      ListenAndServe

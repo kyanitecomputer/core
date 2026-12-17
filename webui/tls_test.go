@@ -1,10 +1,22 @@
 package webui
 
 import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
+
+	"src.kyanite.computer/core/pqtls"
 )
 
 // memStore is an in-memory CertStore for tests.
@@ -40,6 +52,186 @@ func TestCertificateGeneratesAndPersists(t *testing.T) {
 	}
 }
 
+func TestCertificateIsP384(t *testing.T) {
+	cert, err := Certificate(memStore{}, []string{"host"})
+	if err != nil {
+		t.Fatalf("Certificate: %v", err)
+	}
+	if got := leafOf(t, cert).PublicKeyAlgorithm; got != x509.ECDSA {
+		t.Fatalf("key = %v, want ECDSA", got)
+	}
+}
+
+func leafOf(t *testing.T, cert tls.Certificate) *x509.Certificate {
+	t.Helper()
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		t.Fatalf("parse leaf: %v", err)
+	}
+	return leaf
+}
+
+func TestCertificatesGeneratesBothAndReuses(t *testing.T) {
+	store := memStore{}
+	certs, err := Certificates(store, []string{"host"})
+	if err != nil {
+		t.Fatalf("Certificates: %v", err)
+	}
+	if len(certs) != 2 {
+		t.Fatalf("got %d certificates, want 2", len(certs))
+	}
+	if got := leafOf(t, certs[0]).PublicKeyAlgorithm; got != x509.ECDSA {
+		t.Fatalf("first key = %v, want ECDSA", got)
+	}
+	if got := leafOf(t, certs[1]).PublicKeyAlgorithm; got != x509.MLDSA {
+		t.Fatalf("second key = %v, want ML-DSA", got)
+	}
+	again, err := Certificates(store, []string{"host"})
+	if err != nil {
+		t.Fatalf("second Certificates: %v", err)
+	}
+	for i := range certs {
+		if string(certs[i].Certificate[0]) != string(again[i].Certificate[0]) {
+			t.Fatalf("certificate %d regenerated instead of reused", i)
+		}
+	}
+}
+
+// caSigned returns a PEM pair whose leaf is signed by another key.
+func caSigned(t *testing.T) (certPEM, keyPEM []byte) {
+	t.Helper()
+	caPEM, caKey, err := pqtls.GenerateSelfSigned(pqtls.DefaultCertConfig("ca"))
+	if err != nil {
+		t.Fatalf("generate CA: %v", err)
+	}
+	ca, err := tls.X509KeyPair(caPEM, caKey)
+	if err != nil {
+		t.Fatalf("CA pair: %v", err)
+	}
+	priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate leaf key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "host"},
+		DNSNames:     []string{"host"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, leafOf(t, ca), &priv.PublicKey, ca.PrivateKey)
+	if err != nil {
+		t.Fatalf("sign leaf: %v", err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
+		pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+}
+
+func TestCertificatesUploadedCASignedServedAlone(t *testing.T) {
+	store := memStore{}
+	certPEM, keyPEM := caSigned(t)
+	if err := SetCertificate(store, certPEM, keyPEM); err != nil {
+		t.Fatalf("SetCertificate: %v", err)
+	}
+	certs, err := Certificates(store, []string{"host"})
+	if err != nil {
+		t.Fatalf("Certificates: %v", err)
+	}
+	if len(certs) != 1 {
+		t.Fatalf("got %d certificates, want only the uploaded one", len(certs))
+	}
+}
+
+func TestSetCertificateDropsGeneratedMLDSA(t *testing.T) {
+	store := memStore{}
+	if _, err := Certificates(store, []string{"host"}); err != nil {
+		t.Fatalf("Certificates: %v", err)
+	}
+	certPEM, keyPEM := caSigned(t)
+	if err := SetCertificate(store, certPEM, keyPEM); err != nil {
+		t.Fatalf("SetCertificate: %v", err)
+	}
+	certs, err := Certificates(store, []string{"host"})
+	if err != nil {
+		t.Fatalf("Certificates: %v", err)
+	}
+	if len(certs) != 1 {
+		t.Fatalf("got %d certificates after upload, want 1", len(certs))
+	}
+}
+
+// TestServeTLS runs the HTTPS server the way the runtimes do and checks what
+// a client negotiates with it.
+func TestServeTLS(t *testing.T) {
+	certs, err := Certificates(memStore{}, []string{"bmc.test"})
+	if err != nil {
+		t.Fatalf("Certificates: %v", err)
+	}
+	pool := x509.NewCertPool()
+	for _, c := range certs {
+		pool.AddCert(leafOf(t, c))
+	}
+	cfg, err := pqtls.DefaultConfig().Server(certs...)
+	if err != nil {
+		t.Fatalf("Server: %v", err)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Group", r.TLS.CurveID.String())
+		w.Header().Set("X-Proto", r.Proto)
+	})
+	go func() { served <- serveTLS(ctx, ln, h, cfg) }()
+
+	client := &http.Client{Transport: &http.Transport{
+		ForceAttemptHTTP2: true,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, ln.Addr().String())
+		},
+		TLSClientConfig: &tls.Config{RootCAs: pool},
+	}}
+	resp, err := client.Get("https://bmc.test/")
+	if err != nil {
+		t.Fatalf("GET: %v", err)
+	}
+	resp.Body.Close()
+	if got := resp.Header.Get("X-Group"); got != tls.X25519MLKEM768.String() {
+		t.Fatalf("group = %q, want X25519MLKEM768", got)
+	}
+	if got := resp.Header.Get("X-Proto"); got != "HTTP/2.0" {
+		t.Fatalf("proto = %q, want HTTP/2.0", got)
+	}
+	if got := resp.TLS.PeerCertificates[0].PublicKeyAlgorithm; got != x509.MLDSA {
+		t.Fatalf("certificate key = %v, want ML-DSA", got)
+	}
+
+	strict := &http.Client{Transport: &http.Transport{
+		DialContext: client.Transport.(*http.Transport).DialContext,
+		TLSClientConfig: &tls.Config{
+			RootCAs:          pool,
+			CurvePreferences: []tls.CurveID{tls.X25519},
+		},
+	}}
+	if resp, err := strict.Get("https://bmc.test/"); err == nil {
+		resp.Body.Close()
+		t.Fatal("classical-only client was served")
+	}
+
+	cancel()
+	if err := <-served; err != nil {
+		t.Fatalf("serveTLS: %v", err)
+	}
+}
+
 func TestCertificateReusesPersisted(t *testing.T) {
 	store := memStore{}
 	c1, _ := Certificate(store, []string{"host"})
@@ -59,7 +251,7 @@ func TestSetCertificateValidates(t *testing.T) {
 		t.Fatal("expected validation error for garbage PEM")
 	}
 	// A generated pair round-trips through SetCertificate and is then reused.
-	certPEM, keyPEM, err := generateSelfSigned([]string{"host"})
+	certPEM, keyPEM, err := pqtls.GenerateSelfSigned(pqtls.DefaultCertConfig("host"))
 	if err != nil {
 		t.Fatalf("generate: %v", err)
 	}
