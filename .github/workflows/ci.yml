@@ -14,14 +14,14 @@ concurrency:
 
 jobs:
   go:
-    uses: kyanitecomputer/.github/.github/workflows/go.yml@f7946fa3e2e392ca990b5e317886160d25d2b172 # main
+    uses: kyanitecomputer/.github/.github/workflows/go.yml@e750e9ffcf402fa691df0c1784189c4573c29d61 # main
     with:
       gostmt: true
       commentcheck: true
       lint: true
 
   proptest:
-    uses: kyanitecomputer/.github/.github/workflows/go.yml@f7946fa3e2e392ca990b5e317886160d25d2b172 # main
+    uses: kyanitecomputer/.github/.github/workflows/go.yml@e750e9ffcf402fa691df0c1784189c4573c29d61 # main
     with:
       working-directory: internal/proptest
       test-386: false
