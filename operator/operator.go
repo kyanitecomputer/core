@@ -197,6 +197,15 @@ func (o *Operator) Tree() supervise.Tree { return o.sup.Snapshot() }
 // goroutine.
 func (o *Operator) Stats() supervise.Stats { return o.sup.Stats() }
 
+// Ticks returns the supervisor's root loop count, which advances while the loop
+// is alive; see [supervise.Supervisor.Ticks]. A watchdog feeder takes it as its
+// pulse. It is safe to call from any goroutine.
+func (o *Operator) Ticks() uint64 { return o.sup.Ticks() }
+
+// Stall blocks the supervisor loop for d, or until ctx is done, to inject the
+// fault a watchdog should catch; see [supervise.Supervisor.Stall].
+func (o *Operator) Stall(ctx context.Context, d time.Duration) error { return o.sup.Stall(ctx, d) }
+
 // Start satisfies [service.Service] so an Operator can be nested as a child of
 // another supervisor. It is equivalent to [Operator.Run].
 func (o *Operator) Start(ctx context.Context) error { return o.Run(ctx) }
