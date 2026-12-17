@@ -118,7 +118,7 @@ func (p *Plane) DialService(srv nats.InProcessConnProvider) (*bus.Conn, error) {
 // async subscription dispatches serially, preserving the callout's single-owner
 // access to the registry.
 func (p *Plane) Attach(conn *bus.Conn) (*nats.Subscription, error) {
-	return conn.Subscribe(CalloutSubject, func(m *nats.Msg) {
+	sub, err := conn.Subscribe(CalloutSubject, func(m *nats.Msg) {
 		resp, err := p.callout.Handle(string(m.Data))
 		if err != nil {
 			// A malformed or untrusted request cannot be answered; drop it and
@@ -127,6 +127,16 @@ func (p *Plane) Attach(conn *bus.Conn) (*nats.Subscription, error) {
 		}
 		_ = m.Respond([]byte(resp))
 	})
+	if err != nil {
+		return nil, err
+	}
+	// The subscription is sent asynchronously. Until the server has it, a
+	// connecting actor waits out the callout timeout and is refused.
+	if err := conn.NATS().Flush(); err != nil {
+		_ = sub.Unsubscribe()
+		return nil, fmt.Errorf("auth: flush callout subscription: %w", err)
+	}
+	return sub, nil
 }
 
 // ConnectLocal registers a LOCAL principal with a fresh per-boot NKey and opens
