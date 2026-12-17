@@ -14,7 +14,7 @@ require (
 	go.opentelemetry.io/otel/sdk v1.42.0
 	go.opentelemetry.io/otel/trace v1.42.0
 	go.opentelemetry.io/proto/otlp v1.12.0
-	golang.org/x/crypto v0.58.0
+	golang.org/x/crypto v0.62.0
 	google.golang.org/protobuf v1.36.12
 	src.kyanite.computer/schema/gen/go v0.0.0-20261215205830-f073ae29b865
 	src.kyanite.computer/scree v0.0.0-20261217135111-936aa92b69e0
@@ -35,7 +35,7 @@ require (
 	github.com/planetscale/vtprotobuf v0.6.0 // indirect
 	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
 	go.opentelemetry.io/otel/metric v1.42.0 // indirect
-	golang.org/x/sys v0.50.0 // indirect
+	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/time v0.16.0 // indirect
 )
 
