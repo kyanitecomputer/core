@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"src.kyanite.computer/core/telemetry/keys"
+	"src.kyanite.computer/core/testkit/leakcheck"
 )
 
 // settle is how long, in fake time, the tests wait for restarts to play out.
@@ -496,7 +497,7 @@ func TestNoLeaks(t *testing.T) {
 		<-errc
 	})
 	runtime.GC()
-	AssertNoLeaks(t)
+	leakcheck.Assert(t)
 }
 
 func TestPanicValues(t *testing.T) {
