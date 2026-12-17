@@ -38,7 +38,7 @@ func lockable() Guard[ev] {
 // locked->closed, locked ignores knock. Entry/exit actions record a trace.
 func doorConfig(t *testing.T, trace *[]string) *Config[state, trigger, ev] {
 	t.Helper()
-	b := New[state, trigger, ev](closed, WithGuardNames())
+	b := New[state, trigger, ev](closed).Configure(Settings{GuardNames: true})
 	b.State(closed).
 		Permit(openT, open).
 		Permit(lockT, locked, lockable())
@@ -288,7 +288,7 @@ func TestQueueOverflow(t *testing.T) {
 	// A tiny queue; an entry action that fires many reentrant triggers overflows.
 	var m *Instance[state, trigger, ev]
 	overflowed := false
-	b := New[state, trigger, ev](closed, WithQueueCapacity(1))
+	b := New[state, trigger, ev](closed).Configure(Settings{QueueCapacity: 1})
 	b.State(closed).Permit(openT, open)
 	b.State(open).
 		OnEntry(func(ctx context.Context, _ Transition[state, trigger], e ev) error {
@@ -307,5 +307,45 @@ func TestQueueOverflow(t *testing.T) {
 	_ = m.Fire(context.Background(), openT, ev{})
 	if !overflowed {
 		t.Fatal("expected QueueOverflowError on the second reentrant fire")
+	}
+}
+
+func TestSettingsNormalize(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      Settings
+		want    Settings
+		wantErr error // nil means success
+	}{
+		{name: "zero is default", in: Settings{}, want: DefaultSettings()},
+		{
+			name: "explicit values kept",
+			in:   Settings{QueueCapacity: 2, DeferCapacity: 3, GuardNames: true},
+			want: Settings{QueueCapacity: 2, DeferCapacity: 3, GuardNames: true},
+		},
+		{name: "negative queue", in: Settings{QueueCapacity: -1}, wantErr: ErrInvalidSettings},
+		{name: "negative defer", in: Settings{DeferCapacity: -1}, wantErr: ErrInvalidSettings},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.in
+			err := got.Normalize()
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("err = %v, want %v", err, tt.wantErr)
+			}
+			if err == nil && got != tt.want {
+				t.Fatalf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestBuildRejectsInvalidSettings(t *testing.T) {
+	b := New[state, trigger, ev](closed).Configure(Settings{QueueCapacity: -1})
+	b.State(closed).Permit(openT, open)
+	b.State(open)
+	cfg, err := b.Build()
+	if !errors.Is(err, ErrInvalidSettings) || cfg != nil {
+		t.Fatalf("Build = (%v, %v), want (nil, ErrInvalidSettings)", cfg, err)
 	}
 }
