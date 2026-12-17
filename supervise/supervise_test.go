@@ -318,6 +318,110 @@ func TestLiveAdd(t *testing.T) {
 	})
 }
 
+func TestAddDuplicateName(t *testing.T) {
+	quick := Spec{Name: "dup", Restart: Temporary, Start: func(context.Context) error { return nil }}
+	blocking := Spec{Name: "dup", Start: blockUntilDone}
+
+	tests := []struct {
+		name    string
+		first   Spec
+		live    bool // the second Add happens while the supervisor runs
+		stop    bool // the first child is stopped before the second Add
+		second  Spec
+		wantErr error // nil means success
+	}{
+		{name: "idle same name", first: blocking, second: blocking, wantErr: ErrDuplicateChild},
+		{name: "idle other name", first: blocking, second: Spec{Name: "other", Start: blockUntilDone}},
+		{name: "live same name", first: blocking, live: true, second: blocking, wantErr: ErrDuplicateChild},
+		{name: "live other name", first: blocking, live: true, second: Spec{Name: "other", Start: blockUntilDone}},
+		{name: "after the child finished", first: quick, live: true, second: blocking, wantErr: ErrDuplicateChild},
+		{name: "after Stop", first: blocking, live: true, stop: true, second: blocking, wantErr: ErrDuplicateChild},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := newTestSupervisor(t)
+				mustAdd(t, s, Spec{Name: "anchor", Start: blockUntilDone}, tt.first)
+				ctx, cancel := context.WithCancel(context.Background())
+				var errc <-chan error
+				defer func() {
+					cancel()
+					if errc != nil {
+						<-errc
+					}
+				}()
+				if tt.live {
+					errc = runAsync(ctx, s)
+					synctest.Wait()
+				}
+				if tt.stop {
+					if err := s.Stop(ctx, tt.first.Name); err != nil {
+						t.Fatalf("Stop: %v", err)
+					}
+					synctest.Wait()
+				}
+
+				err := s.Add(tt.second)
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("Add(%q) = %v, want %v", tt.second.Name, err, tt.wantErr)
+				}
+
+				want := []string{"anchor", tt.first.Name}
+				if tt.wantErr == nil {
+					want = append(want, tt.second.Name)
+				}
+				var got []string
+				for _, c := range s.Snapshot().Children {
+					got = append(got, c.Name)
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("children = %v, want %v", got, want)
+				}
+			})
+		})
+	}
+}
+
+func TestAddDuplicateNameConcurrent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newTestSupervisor(t)
+		mustAdd(t, s, Spec{Name: "anchor", Start: blockUntilDone})
+		ctx, cancel := context.WithCancel(context.Background())
+		errc := runAsync(ctx, s)
+		synctest.Wait()
+
+		const adders = 8
+		var added, rejected atomic.Int64
+		var wg sync.WaitGroup
+		for range adders {
+			wg.Go(func() {
+				switch err := s.Add(Spec{Name: "race", Start: blockUntilDone}); {
+				case err == nil:
+					added.Add(1)
+				case errors.Is(err, ErrDuplicateChild):
+					rejected.Add(1)
+				default:
+					t.Errorf("Add: %v", err)
+				}
+			})
+		}
+		wg.Wait()
+		if added.Load() != 1 || rejected.Load() != adders-1 {
+			t.Errorf("added %d, rejected %d, want 1 and %d", added.Load(), rejected.Load(), adders-1)
+		}
+		cancel()
+		<-errc
+	})
+}
+
+func TestAddSupervisorDuplicateName(t *testing.T) {
+	s := newTestSupervisor(t)
+	mustAdd(t, s, Spec{Name: "sub", Start: blockUntilDone})
+	if err := s.AddSupervisor(newNamedSupervisor(t, "sub"), Permanent); !errors.Is(err, ErrDuplicateChild) {
+		t.Fatalf("AddSupervisor with a taken name = %v, want ErrDuplicateChild", err)
+	}
+}
+
 func TestNesting(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var leaf atomic.Int64

@@ -14,8 +14,9 @@ import (
 // completion). There are no error channels and no interface to implement;
 // dependencies are captured by the closure.
 type Spec struct {
-	// Name identifies the child in logs, events, and Stop. It should be unique
-	// within a supervisor.
+	// Name identifies the child in logs, events, Stop and Snapshot. It must be
+	// unique within a supervisor, including children that were stopped or
+	// finished: [Supervisor.Add] rejects a repeated name.
 	Name string
 	// Start runs the child. It must return promptly once ctx is cancelled.
 	Start func(ctx context.Context) error
