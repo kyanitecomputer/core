@@ -5,12 +5,21 @@
 // SSH protocol, providing the same interactive shell as the serial console
 // (core/console) over an encrypted channel.
 //
-// # Host Key
+// # Algorithms
 //
-// On first boot an Ed25519 host key is generated using crypto/rand and stored
-// raw (64-byte private seed) in the KV store under "ssh.host_key".  On
-// subsequent boots the key is loaded from the store, providing a stable server
-// identity.
+// The server is post-quantum by default (see [Config]): key exchange is
+// mlkem768x25519-sha256 only, so a client without a hybrid key exchange is
+// refused unless [Config.AllowClassical] is set, and the ciphers are AEAD
+// only. The host keys are ECDSA P-384 and the ssh-mldsa44-ed25519 composite;
+// OpenSSH 10.6 and later can verify both, older releases the first.
+//
+// # Host Keys
+//
+// On first boot each configured host key is generated using crypto/rand and
+// stored in the KV store ("ssh.host_key_ecdsa_p384" as PKCS#8,
+// "ssh.host_key_mldsa44_ed25519" as the 64 byte composite private key, and
+// "ssh.host_key" as the raw 64-byte Ed25519 key). On subsequent boots the keys
+// are loaded from the store, providing a stable server identity.
 //
 // # Authentication
 //
@@ -19,7 +28,8 @@
 //   - Password: stored under "ssh.password" (default: "admin").
 //   - Public key: authorized keys stored as newline-separated OpenSSH wire
 //     format (base64-encoded marshalled public key bytes) under
-//     "ssh.authorized_keys".  Each line is one key.
+//     "ssh.authorized_keys".  Each line is one key. The accepted algorithms
+//     are [Config.PublicKeyAlgorithms].
 //
 // # Architecture
 //
@@ -37,8 +47,7 @@ package sshd
 
 import (
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/rsa"
 	"encoding/base64"
 	"fmt"
 	"io"
@@ -59,7 +68,7 @@ type KeyStore interface {
 // session.  It should block until the session ends.
 type ShellFunc func(rw io.ReadWriter)
 
-// KV keys used by this package.
+// KV keys used by this package. The other host key slots are in hostKeyKinds.
 const (
 	keyHostKey      = "ssh.host_key"        // raw 64-byte Ed25519 private key
 	keyPassword     = "ssh.password"        // plaintext password (default "admin")
@@ -72,24 +81,42 @@ type Server struct {
 	shellFn ShellFunc
 }
 
-// New creates a Server.
+// New creates a Server with the strict [DefaultConfig].
 //
-//   - store is used to persist the host key, password, and authorized keys.
+//   - store is used to persist the host keys, password, and authorized keys.
 //   - shellFn is called for each accepted interactive session.
 //
 // If host key generation fails (e.g. crypto/rand not seeded on first boot),
 // New returns an error and the caller should retry or fall back to serial
 // console only.
 func New(store KeyStore, shellFn ShellFunc) (*Server, error) {
-	signer, err := loadOrGenHostKey(store)
-	if err != nil {
-		return nil, fmt.Errorf("sshd: host key: %w", err)
+	return NewWithConfig(store, shellFn, DefaultConfig())
+}
+
+// NewWithConfig is [New] with the algorithms of cfg.
+func NewWithConfig(store KeyStore, shellFn ShellFunc, cfg Config) (*Server, error) {
+	cfg.Normalize()
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+
+	signers := make([]gossh.Signer, 0, len(cfg.HostKeys))
+	for _, algo := range cfg.HostKeys {
+		signer, err := loadOrGenHostKey(store, algo)
+		if err != nil {
+			return nil, fmt.Errorf("sshd: host key: %w", err)
+		}
+		signers = append(signers, signer)
 	}
 
 	password := loadPassword(store)
 	authorizedKeys := loadAuthorizedKeys(store)
 
-	cfg := &gossh.ServerConfig{
+	scfg := &gossh.ServerConfig{
+		KeyExchanges:            cfg.kexList(),
+		Ciphers:                 cfg.Ciphers,
+		MACs:                    cfg.MACs,
+		PublicKeyAuthAlgorithms: cfg.PublicKeyAlgorithms,
 		// Password authentication.
 		PasswordCallback: func(_ gossh.ConnMetadata, pass []byte) (*gossh.Permissions, error) {
 			if string(pass) == password {
@@ -101,7 +128,10 @@ func New(store KeyStore, shellFn ShellFunc) (*Server, error) {
 
 	// Public-key authentication (optional; only if any keys are stored).
 	if len(authorizedKeys) > 0 {
-		cfg.PublicKeyCallback = func(_ gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
+		scfg.PublicKeyCallback = func(_ gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
+			if bits := rsaBits(key); bits != 0 && bits < RSAMinBits {
+				return nil, fmt.Errorf("sshd: RSA key shorter than %d bits", RSAMinBits)
+			}
 			keyBytes := key.Marshal()
 			for _, ak := range authorizedKeys {
 				if bytes.Equal(ak.Marshal(), keyBytes) {
@@ -112,9 +142,21 @@ func New(store KeyStore, shellFn ShellFunc) (*Server, error) {
 		}
 	}
 
-	cfg.AddHostKey(signer)
+	for _, signer := range signers {
+		scfg.AddHostKey(signer)
+	}
 
-	return &Server{cfg: cfg, shellFn: shellFn}, nil
+	return &Server{cfg: scfg, shellFn: shellFn}, nil
+}
+
+// rsaBits returns the modulus size of an RSA key, and 0 for any other key.
+func rsaBits(key gossh.PublicKey) int {
+	if ck, ok := key.(gossh.CryptoPublicKey); ok {
+		if pub, ok := ck.CryptoPublicKey().(*rsa.PublicKey); ok {
+			return pub.N.BitLen()
+		}
+	}
+	return 0
 }
 
 // ListenAndServe accepts TCP connections on the given port and handles each as
@@ -215,34 +257,6 @@ func (s *Server) handleSession(ch gossh.Channel, reqs <-chan *gossh.Request) {
 }
 
 // --- key management ---------------------------------------------------------
-
-// loadOrGenHostKey loads an Ed25519 host key from store, or generates a new
-// one and saves it.
-func loadOrGenHostKey(store KeyStore) (gossh.Signer, error) {
-	raw, err := store.Get(keyHostKey)
-	if err != nil {
-		// Generate a new Ed25519 key pair.
-		_, priv, err := ed25519.GenerateKey(rand.Reader)
-		if err != nil {
-			return nil, fmt.Errorf("generate: %w", err)
-		}
-		raw = []byte(priv)
-		if err := store.Set(keyHostKey, raw); err != nil {
-			println("[ssh] WARNING: could not persist host key:", err.Error())
-			// Continue with the in-memory key — it will be regenerated next boot.
-		}
-		println("[ssh] generated new Ed25519 host key")
-	}
-	if len(raw) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("corrupt host key (len %d)", len(raw))
-	}
-	signer, err := gossh.NewSignerFromKey(ed25519.PrivateKey(raw))
-	if err != nil {
-		return nil, fmt.Errorf("signer: %w", err)
-	}
-	println("[ssh] host key fingerprint:", gossh.FingerprintSHA256(signer.PublicKey()))
-	return signer, nil
-}
 
 // loadPassword returns the stored SSH password or the default "admin".
 func loadPassword(store KeyStore) string {
