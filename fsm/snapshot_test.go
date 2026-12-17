@@ -120,3 +120,46 @@ func TestVersionIgnoresFunctions(t *testing.T) {
 		t.Fatalf("lock with always-true guards: %v", err)
 	}
 }
+
+func TestVersionCoversGuardNames(t *testing.T) {
+	build := func(names ...string) *Config[state, trigger, ev] {
+		guards := make([]Guard[ev], len(names))
+		for i, n := range names {
+			guards[i] = Guard[ev]{Name: n, Fn: func(context.Context, ev) bool { return true }}
+		}
+		b := New[state, trigger, ev](closed)
+		b.State(closed).Permit(lockT, locked, guards...).Permit(openT, open)
+		b.State(open).Permit(closeT, closed)
+		b.State(locked)
+		cfg, err := b.Build()
+		if err != nil {
+			t.Fatalf("Build: %v", err)
+		}
+		return cfg
+	}
+
+	base := build("a", "bc")
+	tests := []struct {
+		name  string
+		names []string
+		same  bool
+	}{
+		{name: "same names", names: []string{"a", "bc"}, same: true},
+		{name: "renamed guard", names: []string{"a", "bd"}},
+		{name: "swapped order", names: []string{"bc", "a"}},
+		{name: "name boundary moved", names: []string{"ab", "c"}},
+		{name: "unnamed guards", names: []string{"", ""}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := build(tt.names...).version == base.version; got != tt.same {
+				t.Fatalf("version equal = %v, want %v", got, tt.same)
+			}
+		})
+	}
+
+	snap := base.Instance().Snapshot()
+	if err := build("a", "renamed").Instance().Restore(snap); !errors.Is(err, ErrSnapshotVersion) {
+		t.Fatalf("Restore after guard rename err = %v, want ErrSnapshotVersion", err)
+	}
+}

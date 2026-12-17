@@ -49,7 +49,8 @@
 //
 // Guards and actions are never compared, deduplicated or hashed: the compiler
 // may merge identical closures. Guard order is declaration order, and the
-// topology version in a [Snapshot] covers the table, not the functions.
+// topology version in a [Snapshot] covers the table and the guard names, not
+// the functions.
 package fsm
 
 import (
@@ -110,8 +111,9 @@ func (t Transition[S, T]) String() string {
 }
 
 // Guard is a named, side-effect-free predicate evaluated at fire time. The name
-// is explicit (no reflection) and used only for diagnostics when guard-name
-// collection is enabled.
+// is explicit (no reflection). It is reported in [GuardsRejectedError] when
+// [Settings.GuardNames] is set and is part of the snapshot version, so rename a
+// guard whose meaning changes.
 type Guard[E any] struct {
 	Name string
 	Fn   func(ctx context.Context, ev E) bool
