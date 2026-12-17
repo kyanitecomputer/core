@@ -3,40 +3,64 @@
 package fsm
 
 import (
+	"errors"
 	"fmt"
 	"time"
 )
 
 // DefaultQueueCapacity is the run-to-completion queue depth used when
-// [WithQueueCapacity] is not supplied.
+// [Settings.QueueCapacity] is zero.
 const DefaultQueueCapacity = 8
 
-// DefaultDeferCapacity is the deferral ring depth used when [WithDeferCapacity]
-// is not supplied.
+// DefaultDeferCapacity is the deferral ring depth used when
+// [Settings.DeferCapacity] is zero.
 const DefaultDeferCapacity = 8
 
-// settings holds non-generic build options so Option values need not be
-// parameterized.
-type settings struct {
-	queueCap   int
-	deferCap   int
-	guardNames bool
+// ErrInvalidSettings is wrapped by the error [Builder.Build] returns for
+// settings that [Settings.Normalize] rejects.
+var ErrInvalidSettings = errors.New("fsm: invalid settings")
+
+// Settings describes how a [Builder] sizes and instruments the machine it
+// builds. Start from [DefaultSettings], change what the machine needs and pass
+// it to [Builder.Configure]; [Builder.Build] calls [Settings.Normalize]. It is
+// not named Config because [Config] is the compiled machine.
+type Settings struct {
+	// QueueCapacity is the run-to-completion queue depth per instance. Zero
+	// means [DefaultQueueCapacity].
+	QueueCapacity int
+	// DeferCapacity is the deferral ring depth per instance, for machines that
+	// use Defer. Zero means [DefaultDeferCapacity].
+	DeferCapacity int
+	// GuardNames collects the names of failing guards into
+	// [GuardsRejectedError]. It is off by default to avoid the allocation.
+	GuardNames bool
 }
 
-// Option configures a [Builder] (and the [Config] it produces).
-type Option func(*settings)
+// DefaultSettings returns the baseline settings.
+func DefaultSettings() Settings {
+	return Settings{
+		QueueCapacity: DefaultQueueCapacity,
+		DeferCapacity: DefaultDeferCapacity,
+	}
+}
 
-// WithQueueCapacity sets the run-to-completion queue depth (per instance).
-// Values < 1 are clamped to 1.
-func WithQueueCapacity(n int) Option { return func(s *settings) { s.queueCap = n } }
-
-// WithDeferCapacity sets the deferral ring depth (per instance) for machines
-// that use Defer. Values < 1 are clamped to 1.
-func WithDeferCapacity(n int) Option { return func(s *settings) { s.deferCap = n } }
-
-// WithGuardNames enables collection of failing guard names into
-// [GuardsRejectedError]. Off by default to avoid the allocation.
-func WithGuardNames() Option { return func(s *settings) { s.guardNames = true } }
+// Normalize fills zero capacities from [DefaultSettings] and reports the first
+// invalid value as an error wrapping [ErrInvalidSettings].
+func (s *Settings) Normalize() error {
+	if s.QueueCapacity == 0 {
+		s.QueueCapacity = DefaultQueueCapacity
+	}
+	if s.DeferCapacity == 0 {
+		s.DeferCapacity = DefaultDeferCapacity
+	}
+	switch {
+	case s.QueueCapacity < 0:
+		return fmt.Errorf("%w: negative queue capacity %d", ErrInvalidSettings, s.QueueCapacity)
+	case s.DeferCapacity < 0:
+		return fmt.Errorf("%w: negative defer capacity %d", ErrInvalidSettings, s.DeferCapacity)
+	}
+	return nil
+}
 
 // stateBuild accumulates one state's configuration during building.
 type stateBuild[S ~uint8, T ~uint8, E any] struct {
@@ -59,9 +83,16 @@ type stateBuild[S ~uint8, T ~uint8, E any] struct {
 // Builder configures a machine fluently, then lowers it with [Builder.Build].
 type Builder[S ~uint8, T ~uint8, E any] struct {
 	initial  S
-	set      settings
+	set      Settings
 	states   map[S]*stateBuild[S, T, E]
 	observer Observer[S, T, E]
+}
+
+// Configure replaces the builder's [Settings]. The default is
+// [DefaultSettings]; the settings are validated by [Builder.Build].
+func (b *Builder[S, T, E]) Configure(set Settings) *Builder[S, T, E] {
+	b.set = set
+	return b
 }
 
 // Observe registers a transition observer invoked after every completed
@@ -73,21 +104,12 @@ func (b *Builder[S, T, E]) Observe(o Observer[S, T, E]) *Builder[S, T, E] {
 	return b
 }
 
-// New returns a Builder for a machine whose initial state is initial.
-func New[S ~uint8, T ~uint8, E any](initial S, opts ...Option) *Builder[S, T, E] {
-	set := settings{queueCap: DefaultQueueCapacity, deferCap: DefaultDeferCapacity}
-	for _, o := range opts {
-		o(&set)
-	}
-	if set.queueCap < 1 {
-		set.queueCap = 1
-	}
-	if set.deferCap < 1 {
-		set.deferCap = 1
-	}
+// New returns a Builder for a machine whose initial state is initial, with
+// [DefaultSettings] until [Builder.Configure] says otherwise.
+func New[S ~uint8, T ~uint8, E any](initial S) *Builder[S, T, E] {
 	return &Builder[S, T, E]{
 		initial: initial,
-		set:     set,
+		set:     DefaultSettings(),
 		states:  make(map[S]*stateBuild[S, T, E]),
 	}
 }
@@ -210,9 +232,14 @@ func (c *StateCfg[S, T, E]) add(t T, cand candidate[S, T, E]) {
 
 // Build validates the configuration and lowers it into an immutable [Config].
 // It reports a [BuildError] for structural problems (duplicate unguarded
-// transitions, an unguarded transition that is not declared last). After Build,
-// the fire path allocates nothing and cannot panic on input.
+// transitions, an unguarded transition that is not declared last) and an error
+// wrapping [ErrInvalidSettings] for settings [Settings.Normalize] rejects.
+// After Build, the fire path allocates nothing and cannot panic on input.
 func (b *Builder[S, T, E]) Build() (*Config[S, T, E], error) {
+	set := b.set
+	if err := set.Normalize(); err != nil {
+		return nil, err
+	}
 	var issues []string
 
 	maxState := int(b.initial)
@@ -336,8 +363,8 @@ func (b *Builder[S, T, E]) Build() (*Config[S, T, E], error) {
 		numTriggers:   numTriggers,
 		table:         table,
 		states:        states,
-		queueCap:      b.set.queueCap,
-		guardNames:    b.set.guardNames,
+		queueCap:      set.QueueCapacity,
+		guardNames:    set.GuardNames,
 		observer:      b.observer,
 		parent:        h.parent,
 		depth:         h.depth,
@@ -345,7 +372,7 @@ func (b *Builder[S, T, E]) Build() (*Config[S, T, E], error) {
 		ancestors:     h.ancestors,
 		wordsPerState: h.wordsPerState,
 		maxDepth:      h.maxDepth,
-		deferCap:      b.set.deferCap,
+		deferCap:      set.DeferCapacity,
 		hasDefer:      hasDefer,
 		deferMask:     deferMask,
 		deferWords:    deferWords,

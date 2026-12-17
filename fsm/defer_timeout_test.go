@@ -13,9 +13,9 @@ import (
 // buildDefer: off defers activate and permits power->on; on permits
 // activate->active. A flat machine, so deferral is exercised independently of
 // hierarchy.
-func buildDefer(t *testing.T, opts ...Option) *Config[pstate, ptrig, pev] {
+func buildDefer(t *testing.T, set Settings) *Config[pstate, ptrig, pev] {
 	t.Helper()
-	b := New[pstate, ptrig, pev](off, opts...)
+	b := New[pstate, ptrig, pev](off).Configure(set)
 	b.State(off).Defer(activate).Permit(power, on)
 	b.State(on).Permit(activate, active)
 	b.State(active)
@@ -27,7 +27,7 @@ func buildDefer(t *testing.T, opts ...Option) *Config[pstate, ptrig, pev] {
 }
 
 func TestDeferReofferedOnStateChange(t *testing.T) {
-	m := buildDefer(t).Instance()
+	m := buildDefer(t, Settings{}).Instance()
 	ctx := context.Background()
 
 	// activate is deferred in off: accepted, no error, no state change.
@@ -84,7 +84,7 @@ func TestDeferHeldWithoutStateChange(t *testing.T) {
 }
 
 func TestDeferOverflow(t *testing.T) {
-	m := buildDefer(t, WithDeferCapacity(1)).Instance()
+	m := buildDefer(t, Settings{DeferCapacity: 1}).Instance()
 	ctx := context.Background()
 
 	if err := m.Fire(ctx, activate, pev{}); err != nil {

@@ -105,7 +105,8 @@ type Machine[S ~uint8, T ~uint8, E any] struct{ /* compiled, immutable config + 
 
 type Builder[S ~uint8, T ~uint8, E any] struct{ ... }
 
-func New[S ~uint8, T ~uint8, E any](initial S, opts ...Option) *Builder[S, T, E]
+func New[S ~uint8, T ~uint8, E any](initial S) *Builder[S, T, E]
+func (b *Builder[S, T, E]) Configure(set Settings) *Builder[S, T, E] // queue/defer capacity, guard names
 
 func (b *Builder[S, T, E]) State(s S) *StateCfg[S, T, E]
 
@@ -178,8 +179,9 @@ type BuildError struct{ ... }  // unreachable state, guard overlap, hierarchy cy
   table).
 
 Run-to-completion: `Fire` during an action (same goroutine, by construction) pushes onto a
-fixed ring (default cap 8, build-time option) and the outer `Fire` drains it. Deferred triggers
-go to a second fixed ring and are re-offered in FIFO order after every state change. Both rings
+fixed ring (default cap 8, `Settings.QueueCapacity`) and the outer `Fire` drains it. Deferred
+triggers go to a second fixed ring (`Settings.DeferCapacity`) and are re-offered in FIFO order after
+every state change. Both rings
 are inline arrays in `Instance` — zero heap.
 
 ---

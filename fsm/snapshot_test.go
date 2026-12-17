@@ -40,7 +40,7 @@ func TestSnapshotRestoreRoundtrip(t *testing.T) {
 }
 
 func TestSnapshotRestoreDeferred(t *testing.T) {
-	cfg := buildDefer(t)
+	cfg := buildDefer(t, Settings{})
 	ctx := context.Background()
 
 	m := cfg.Instance()
