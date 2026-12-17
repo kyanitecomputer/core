@@ -2,20 +2,14 @@ package webui
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
 	"errors"
 	"fmt"
-	"math/big"
 	"net"
 	"net/http"
-	"net/netip"
-	"time"
+
+	"src.kyanite.computer/core/pqtls"
 )
 
 // CertStore is the minimal persistence needed for the TLS material.
@@ -27,47 +21,115 @@ type CertStore interface {
 
 // KV keys holding the PEM-encoded TLS material. The same slots hold either a
 // generated self-signed pair or an operator-uploaded certificate, so uploading
-// simply overwrites them and survives reboot.
+// simply overwrites them and survives reboot. The ML-DSA pair is only ever
+// generated here; see [Certificates].
 const (
 	keyTLSCert = "web.tls_cert" // PEM CERTIFICATE (leaf, optional chain)
 	keyTLSKey  = "web.tls_key"  // PEM PRIVATE KEY (PKCS#8)
+
+	keyTLSCertMLDSA = "web.tls_cert_mldsa"
+	keyTLSKeyMLDSA  = "web.tls_key_mldsa"
 )
 
-// selfSignedValidity is the lifetime of a generated self-signed certificate.
-const selfSignedValidity = 10 * 365 * 24 * time.Hour
+// mldsaKey is the parameter set of the generated ML-DSA certificate. ML-DSA-65
+// is the NIST category 3 set, matching P-384, and its handshake is 2.4 KB
+// smaller than ML-DSA-87's; browsers that verify ML-DSA accept all three.
+const mldsaKey = pqtls.MLDSA65
 
-// Certificate returns the TLS certificate to serve with. If an uploaded or
-// previously generated pair is present in the store it is used; otherwise a
-// self-signed certificate is generated for hosts (DNS names and/or IPs),
-// persisted, and returned. Browsers warn on the self-signed default until an
-// operator uploads a trusted certificate via [SetCertificate].
+// Certificate returns the classical TLS certificate to serve with. If an
+// uploaded or previously generated pair is present in the store it is used;
+// otherwise an ECDSA P-384 self-signed certificate is generated for hosts
+// (DNS names and/or IPs), persisted, and returned. Browsers warn on the
+// self-signed default until an operator uploads a trusted certificate via
+// [SetCertificate].
+//
+// Use [Certificates] to also get the ML-DSA certificate.
 func Certificate(store CertStore, hosts []string) (tls.Certificate, error) {
-	certPEM, cerr := store.Get(keyTLSCert)
-	keyPEM, kerr := store.Get(keyTLSKey)
-	if cerr == nil && kerr == nil && len(certPEM) > 0 && len(keyPEM) > 0 {
-		cert, err := tls.X509KeyPair(certPEM, keyPEM)
-		if err == nil {
-			return cert, nil
-		}
-		// Stored material is corrupt; fall through and regenerate.
-	}
+	cert, _, err := classical(store, hosts)
+	return cert, err
+}
 
-	certPEM, keyPEM, err := generateSelfSigned(hosts)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("webui: self-signed cert: %w", err)
+// classical is [Certificate]; generated reports that it made the pair.
+func classical(store CertStore, hosts []string) (cert tls.Certificate, generated bool, err error) {
+	if stored, ok := load(store, keyTLSCert, keyTLSKey); ok {
+		return stored, false, nil
 	}
-	if err := store.Set(keyTLSCert, certPEM); err != nil {
+	cert, err = generate(store, hosts, pqtls.ECDSAP384, keyTLSCert, keyTLSKey)
+	return cert, true, err
+}
+
+// Certificates returns every certificate to serve, for [pqtls.Config.Server]
+// or [ListenAndServeTLS]: the classical one from [Certificate] and, when the
+// classical one is self-signed, an ML-DSA-65 self-signed one that clients
+// verifying ML-DSA are given instead.
+//
+// A certificate an operator uploaded with [SetCertificate] that is not
+// self-signed is served alone. Browsers verifying ML-DSA would otherwise be
+// handed an untrusted self-signed certificate in place of the trusted one.
+func Certificates(store CertStore, hosts []string) ([]tls.Certificate, error) {
+	cert, generated, err := classical(store, hosts)
+	if err != nil {
+		return nil, err
+	}
+	certs := []tls.Certificate{cert}
+	if pq, ok := load(store, keyTLSCertMLDSA, keyTLSKeyMLDSA); ok {
+		return append(certs, pq), nil
+	}
+	if !generated && !selfSigned(cert) {
+		return certs, nil
+	}
+	pq, err := generate(store, hosts, mldsaKey, keyTLSCertMLDSA, keyTLSKeyMLDSA)
+	if err != nil {
+		return nil, err
+	}
+	return append(certs, pq), nil
+}
+
+// load returns the pair stored under the given keys, if it is present and valid.
+func load(store CertStore, certKey, keyKey string) (tls.Certificate, bool) {
+	certPEM, cerr := store.Get(certKey)
+	keyPEM, kerr := store.Get(keyKey)
+	if cerr != nil || kerr != nil || len(certPEM) == 0 || len(keyPEM) == 0 {
+		return tls.Certificate{}, false
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
+	return cert, err == nil
+}
+
+// generate makes a self-signed pair of the given key type and persists it
+// under the given keys. A pair that cannot be persisted is still returned and
+// is regenerated at the next start.
+func generate(store CertStore, hosts []string, key pqtls.KeyType, certKey, keyKey string) (tls.Certificate, error) {
+	cfg := pqtls.DefaultCertConfig(hosts...)
+	cfg.Key = key
+	certPEM, keyPEM, err := pqtls.GenerateSelfSigned(cfg)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("webui: self-signed %v cert: %w", key, err)
+	}
+	if err := store.Set(certKey, certPEM); err != nil {
 		println("[web] WARNING: could not persist TLS cert:", err.Error())
 	}
-	if err := store.Set(keyTLSKey, keyPEM); err != nil {
+	if err := store.Set(keyKey, keyPEM); err != nil {
 		println("[web] WARNING: could not persist TLS key:", err.Error())
 	}
 	return tls.X509KeyPair(certPEM, keyPEM)
 }
 
+// selfSigned reports whether the leaf of cert signed itself.
+func selfSigned(cert tls.Certificate) bool {
+	if len(cert.Certificate) == 0 {
+		return false
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	return err == nil && leaf.CheckSignatureFrom(leaf) == nil
+}
+
 // SetCertificate validates a PEM certificate/key pair and stores it, replacing
-// the current (possibly self-signed) material. The change takes effect on the
-// next server start. It is the entry point for operator certificate upload.
+// the current (possibly self-signed) material, including any generated ML-DSA
+// certificate, which [Certificates] makes again only if the new certificate is
+// self-signed. The change takes effect on the next server start. It is the
+// entry point for operator certificate upload; a PQ-only deployment uploads
+// an ML-DSA pair here.
 func SetCertificate(store CertStore, certPEM, keyPEM []byte) error {
 	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
 		return fmt.Errorf("webui: invalid certificate/key pair: %w", err)
@@ -78,69 +140,44 @@ func SetCertificate(store CertStore, certPEM, keyPEM []byte) error {
 	if err := store.Set(keyTLSKey, keyPEM); err != nil {
 		return fmt.Errorf("webui: store key: %w", err)
 	}
+	for _, k := range []string{keyTLSCertMLDSA, keyTLSKeyMLDSA} {
+		if err := store.Set(k, nil); err != nil {
+			return fmt.Errorf("webui: clear ML-DSA cert: %w", err)
+		}
+	}
 	return nil
 }
 
-// generateSelfSigned creates an ECDSA P-256 self-signed certificate valid for
-// the given hosts (parsed as IPs when possible, else treated as DNS names).
-func generateSelfSigned(hosts []string) (certPEM, keyPEM []byte, err error) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+// ListenAndServeTLS serves h over HTTPS on the given TCP port until ctx is
+// cancelled, with the strict [pqtls.DefaultConfig]: TLS 1.3, hybrid
+// post-quantum key exchange only, and ML-DSA certificates for clients that
+// verify them. Go's net/http negotiates HTTP/2 automatically via TLS ALPN. On
+// bare metal the listener comes from the lneto stack via net.SocketFunc.
+//
+// Pass the result of [Certificates] to serve both an ML-DSA and a P-384
+// certificate.
+func ListenAndServeTLS(ctx context.Context, port uint16, h http.Handler, certs ...tls.Certificate) error {
+	cfg, err := pqtls.DefaultConfig().Server(certs...)
 	if err != nil {
-		return nil, nil, err
+		return fmt.Errorf("webui: tls config: %w", err)
 	}
-	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
-	if err != nil {
-		return nil, nil, err
-	}
-
-	cn := "kyanite"
-	if len(hosts) > 0 {
-		cn = hosts[0]
-	}
-	tmpl := x509.Certificate{
-		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: cn, Organization: []string{"Kyanite"}},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(selfSignedValidity),
-		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
-		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		BasicConstraintsValid: true,
-		IsCA:                  true,
-	}
-	for _, h := range hosts {
-		if addr, perr := netip.ParseAddr(h); perr == nil {
-			tmpl.IPAddresses = append(tmpl.IPAddresses, net.IP(addr.AsSlice()))
-		} else {
-			tmpl.DNSNames = append(tmpl.DNSNames, h)
-		}
-	}
-
-	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
-	if err != nil {
-		return nil, nil, err
-	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(priv)
-	if err != nil {
-		return nil, nil, err
-	}
-	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
-	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
-	return certPEM, keyPEM, nil
+	return ListenAndServeTLSConfig(ctx, port, h, cfg)
 }
 
-// ListenAndServeTLS serves h over HTTPS on the given TCP port until ctx is
-// cancelled. Go's net/http negotiates HTTP/2 automatically via TLS ALPN. On
-// bare metal the listener comes from the lneto stack via net.SocketFunc.
-func ListenAndServeTLS(ctx context.Context, port uint16, h http.Handler, cert tls.Certificate) error {
+// ListenAndServeTLSConfig is [ListenAndServeTLS] with a caller-built
+// configuration, for example [pqtls.Config.Server] with AllowClassical set.
+func ListenAndServeTLSConfig(ctx context.Context, port uint16, h http.Handler, cfg *tls.Config) error {
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
 		return fmt.Errorf("webui: listen :%d: %w", port, err)
 	}
+	return serveTLS(ctx, ln, h, cfg)
+}
+
+// serveTLS serves h over HTTPS on ln until ctx is cancelled.
+func serveTLS(ctx context.Context, ln net.Listener, h http.Handler, cfg *tls.Config) error {
 	srv := newHTTPServer(h)
-	srv.TLSConfig = &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-	}
+	srv.TLSConfig = cfg
 	go func() {
 		<-ctx.Done()
 		_ = srv.Close()
