@@ -7,6 +7,8 @@
 //
 //   - [src.kyanite.computer/core/testkit/golden] compares output with files
 //     under testdata and rewrites them with -update.
+//   - [src.kyanite.computer/core/testkit/leakcheck] fails a test that leaves a
+//     supervised goroutine behind.
 //   - [src.kyanite.computer/core/testkit/natstest] starts an in-process NATS
 //     server for a test.
 //

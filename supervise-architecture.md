@@ -185,9 +185,10 @@ Rules that follow for first-party code:
 ## 10. Tests
 
 All time-dependent behaviour is tested in `testing/synctest` bubbles with `synctest.Sleep`; nothing
-sleeps in real time. `AssertNoLeaks` reads the `goroutineleak` profile (default in Go 1.27, and its
-output carries goroutine labels) and fails on a goroutine that still has a `supervise.path` label. It
-does not see goroutines that are blocked on something a running goroutine still references, so a
+sleeps in real time. `testkit/leakcheck.Assert` reads the `goroutineleak` profile (default in Go
+1.27, and its output carries goroutine labels) and fails on a goroutine that still has a
+`supervise.path` label. It lives in `testkit` so production binaries do not link `testing`. It does
+not see goroutines that are blocked on something a running goroutine still references, so a
 straggler check should also compare `Stats().Live`. A Hegel test in `internal/proptest` runs random
 trees through random failures and checks that a Hold slot never has two incarnations alive, that
 `Stats().Live` equals the number of running incarnations, and that `Run` returns.
