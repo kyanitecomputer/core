@@ -107,6 +107,9 @@ func TestConsoleFormat(t *testing.T) {
 		{name: "with component", log: func(l *slog.Logger) {
 			l.With(slog.String(keys.Component, "bmc")).Info("chassis ready", "power", "off")
 		}, want: "INF [bmc] chassis ready power=off\r\n"},
+		{name: "traceback left out", log: func(l *slog.Logger) {
+			l.Error("crashed", slog.String(keys.ExceptionStacktrace, "goroutine 1\nmain.main()"), slog.Int("boot", 4))
+		}, want: "ERR crashed boot=4\r\n"},
 		{name: "debug filtered", log: func(l *slog.Logger) { l.Debug("hidden") }, want: ""},
 		{name: "group flattened", log: func(l *slog.Logger) { l.WithGroup("g").Info("m", "k", 1) }, want: "INF m k=1\r\n"},
 		{name: "resource not printed", log: func(l *slog.Logger) { l.Info("m") }, want: "INF m\r\n"},

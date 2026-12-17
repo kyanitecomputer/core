@@ -64,6 +64,23 @@ const (
 	SupervisePath Key = "supervise.path"
 )
 
+// Boot, reset and crash keys. A crash record is reported with the OpenTelemetry
+// exception.stacktrace attribute, which is too long for a console line: the
+// console sink leaves it out, the journal and the OTLP export keep it.
+const (
+	// BootCount is the number of boots since the retained RAM was last empty.
+	BootCount Key = "boot.count"
+	// ResetReason is why the system started: power-on, external, watchdog,
+	// software or unknown.
+	ResetReason Key = "reset.reason"
+	// ResetSource names the hardware behind the reset, for example "wdt1".
+	ResetSource Key = "reset.source"
+	// ResetStatus is the raw reset status register, in hexadecimal.
+	ResetStatus Key = "reset.status"
+	// ExceptionStacktrace is the traceback of a crash.
+	ExceptionStacktrace Key = "exception.stacktrace"
+)
+
 // State-machine keys (project-local fsm.* namespace) for transition span events
 // and structured logs. All values are low-cardinality by construction: states
 // and triggers are enums with generated names, and kind is a fixed small set.

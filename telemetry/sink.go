@@ -158,7 +158,7 @@ func (w consoleWriter) Write(p []byte) (int, error) {
 
 // appendLine formats e as "LVL [component] message key=value ...\r\n". The
 // format is terse and allocation-light for an 80-column console. Resource
-// attributes are not printed.
+// attributes and tracebacks are not printed.
 func appendLine(b []byte, e *Entry) []byte {
 	b = append(b, levelTag(e.Level)...)
 	b = append(b, ' ')
@@ -172,7 +172,7 @@ func appendLine(b []byte, e *Entry) []byte {
 	}
 	b = append(b, e.Message...)
 	for _, a := range e.Attrs {
-		if a.Key != keys.Component {
+		if a.Key != keys.Component && a.Key != keys.ExceptionStacktrace {
 			b = appendAttr(b, a)
 		}
 	}
