@@ -72,7 +72,7 @@ google.golang.org/protobuf v1.36.12 h1:pJOKDDOyeXErUroCihFAd5LQuwXBSpVnKGrj5o/fw
 google.golang.org/protobuf v1.36.12/go.mod h1:HTf+CrKn2C3g5S8VImy6tdcUvCska2kB7j23XfzDpco=
 src.kyanite.computer/schema/gen/go v0.0.0-20261215205830-f073ae29b865 h1:2rKZ1h9ZsPx+XwhztaPhGffFnWzqDN1V8FB9Kb+UjiE=
 src.kyanite.computer/schema/gen/go v0.0.0-20261215205830-f073ae29b865/go.mod h1:07a7Vrp33XvdHBTqMiEto2o7/lQSnIPO7ORlyEoTlMA=
-src.kyanite.computer/scree v0.0.0-20261217135111-936aa92b69e0 h1:7uS3c0/Fab8NSrAJIncPeG0W1L2aX68CENjTcfgE2gg=
-src.kyanite.computer/scree v0.0.0-20261217135111-936aa92b69e0/go.mod h1:96m3iP58pNMQE/nite6SIenXu2KTckc0Mb6EM0jWQn0=
+src.kyanite.computer/scree v0.0.0-20261218105012-4504f0530de9 h1:Mb515bHe3+clBRhdn8AYjySezmNlhBN3jkXbEC+Wd7g=
+src.kyanite.computer/scree v0.0.0-20261218105012-4504f0530de9/go.mod h1:96m3iP58pNMQE/nite6SIenXu2KTckc0Mb6EM0jWQn0=
 src.kyanite.computer/scree/jetstream v0.0.0-20261217135111-936aa92b69e0 h1:LP/4RHo8x6fYZLiYRG/rbuHlPAG/83TdztG2FvAPXVU=
 src.kyanite.computer/scree/jetstream v0.0.0-20261217135111-936aa92b69e0/go.mod h1:x6MJysruthQHKIWrxAMzhpgDN/Jbm3ohdLh5VJUS+PI=
