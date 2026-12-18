@@ -18,4 +18,4 @@ jobs:
       contents: read
       pull-requests: write
       statuses: read
-    uses: kyanitecomputer/.github/.github/workflows/approve.yml@main
+    uses: kyanitecomputer/.github/.github/workflows/approve.yml@e750e9ffcf402fa691df0c1784189c4573c29d61 # main
