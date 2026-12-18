@@ -1,0 +1,21 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 3 * * 2"
+
+permissions:
+  contents: read
+
+jobs:
+  codeql:
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: kyanitecomputer/.github/.github/workflows/codeql.yml@8bd9761c8d24b7a4a7aa8fbd924543e511ff96dd # main
+    with:
+      build-command: go build ./...
