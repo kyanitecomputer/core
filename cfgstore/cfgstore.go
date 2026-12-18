@@ -107,6 +107,12 @@ func (st *Store) Delete(key string) error {
 	return st.s.DeleteMeta(st.ns, key)
 }
 
+// Stats returns the usage of the Scree volume under the store: its erase
+// blocks, how full its journal is and how often it compacted.
+func (st *Store) Stats() scree.StoreStats {
+	return st.s.Stats()
+}
+
 // Keys returns all stored keys, sorted.
 func (st *Store) Keys() ([]string, error) {
 	return st.s.MetaKeys(st.ns)

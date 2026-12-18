@@ -184,3 +184,23 @@ func TestSetsOutlastJournal(t *testing.T) {
 		t.Fatalf("Get after %d writes = %v, %v, want %v", writes, v, err, want)
 	}
 }
+
+// TestStats checks that the statistics describe the volume and follow writes.
+func TestStats(t *testing.T) {
+	st, err := OpenRAM(2 * 1024 * 1024)
+	if err != nil {
+		t.Fatalf("OpenRAM: %v", err)
+	}
+	before := st.Stats()
+	if before.TotalBlocks != 2*1024*1024/ramEraseBlockSize || before.JournalUnits == 0 || before.Compactions != 0 {
+		t.Fatalf("Stats() = %+v", before)
+	}
+	for i := range 100 {
+		if err := st.Set("k", bytes.Repeat([]byte{byte(i)}, 400)); err != nil {
+			t.Fatalf("Set #%d: %v", i, err)
+		}
+	}
+	if after := st.Stats(); after.JournalUsedUnits < before.JournalUsedUnits+100 {
+		t.Errorf("Stats() after 100 writes = %+v, was %+v", after, before)
+	}
+}
