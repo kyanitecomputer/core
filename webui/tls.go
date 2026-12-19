@@ -3,7 +3,6 @@ package webui
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -31,10 +30,47 @@ const (
 	keyTLSKeyMLDSA  = "web.tls_key_mldsa"
 )
 
-// mldsaKey is the parameter set of the generated ML-DSA certificate. ML-DSA-65
-// is the NIST category 3 set, matching P-384, and its handshake is 2.4 KB
-// smaller than ML-DSA-87's; browsers that verify ML-DSA accept all three.
-const mldsaKey = pqtls.MLDSA65
+// deviceConfig returns the pqtls configuration for the slots above: the
+// P-384 certificate, then the ML-DSA-65 one unless mldsa is false.
+func deviceConfig(store CertStore, hosts []string, mldsa bool) pqtls.DeviceConfig {
+	cfg := pqtls.DefaultDeviceConfig(hosts...)
+	cfg.Store = lenient{store}
+	cfg.Certs = []pqtls.DeviceCert{{Type: pqtls.ECDSAP384, Slot: pqtls.Slot{Cert: keyTLSCert, Key: keyTLSKey}}}
+	if mldsa {
+		// ML-DSA-65 is the NIST category 3 set, matching P-384, and its
+		// handshake is 2.4 KB smaller than ML-DSA-87's; browsers that verify
+		// ML-DSA accept all three.
+		pq := pqtls.DeviceCert{Type: pqtls.MLDSA65, Slot: pqtls.Slot{Cert: keyTLSCertMLDSA, Key: keyTLSKeyMLDSA}}
+		cfg.Certs = append(cfg.Certs, pq)
+	}
+	return cfg
+}
+
+// lenient adapts a CertStore, whose Get does not tell a missing key from a
+// failure, to [pqtls.Store]: every Get error is a missing key.
+type lenient struct{ CertStore }
+
+func (l lenient) Get(key string) ([]byte, error) {
+	v, err := l.CertStore.Get(key)
+	if err != nil {
+		return nil, nil
+	}
+	return v, nil
+}
+
+// provision is [pqtls.Provision] that reports a certificate it could not
+// persist on the console: the pair is still served and made again at the
+// next start.
+func provision(store CertStore, hosts []string, mldsa bool) ([]tls.Certificate, error) {
+	certs, res, err := pqtls.Provision(deviceConfig(store, hosts, mldsa))
+	if err != nil {
+		return nil, fmt.Errorf("webui: %w", err)
+	}
+	if res.SaveErr != nil {
+		println("[web] WARNING: could not persist TLS cert:", res.SaveErr.Error())
+	}
+	return certs, nil
+}
 
 // Certificate returns the classical TLS certificate to serve with. If an
 // uploaded or previously generated pair is present in the store it is used;
@@ -45,17 +81,11 @@ const mldsaKey = pqtls.MLDSA65
 //
 // Use [Certificates] to also get the ML-DSA certificate.
 func Certificate(store CertStore, hosts []string) (tls.Certificate, error) {
-	cert, _, err := classical(store, hosts)
-	return cert, err
-}
-
-// classical is [Certificate]; generated reports that it made the pair.
-func classical(store CertStore, hosts []string) (cert tls.Certificate, generated bool, err error) {
-	if stored, ok := load(store, keyTLSCert, keyTLSKey); ok {
-		return stored, false, nil
+	certs, err := provision(store, hosts, false)
+	if err != nil {
+		return tls.Certificate{}, err
 	}
-	cert, err = generate(store, hosts, pqtls.ECDSAP384, keyTLSCert, keyTLSKey)
-	return cert, true, err
+	return certs[0], nil
 }
 
 // Certificates returns every certificate to serve, for [pqtls.Config.Server]
@@ -67,61 +97,7 @@ func classical(store CertStore, hosts []string) (cert tls.Certificate, generated
 // self-signed is served alone. Browsers verifying ML-DSA would otherwise be
 // handed an untrusted self-signed certificate in place of the trusted one.
 func Certificates(store CertStore, hosts []string) ([]tls.Certificate, error) {
-	cert, generated, err := classical(store, hosts)
-	if err != nil {
-		return nil, err
-	}
-	certs := []tls.Certificate{cert}
-	if pq, ok := load(store, keyTLSCertMLDSA, keyTLSKeyMLDSA); ok {
-		return append(certs, pq), nil
-	}
-	if !generated && !selfSigned(cert) {
-		return certs, nil
-	}
-	pq, err := generate(store, hosts, mldsaKey, keyTLSCertMLDSA, keyTLSKeyMLDSA)
-	if err != nil {
-		return nil, err
-	}
-	return append(certs, pq), nil
-}
-
-// load returns the pair stored under the given keys, if it is present and valid.
-func load(store CertStore, certKey, keyKey string) (tls.Certificate, bool) {
-	certPEM, cerr := store.Get(certKey)
-	keyPEM, kerr := store.Get(keyKey)
-	if cerr != nil || kerr != nil || len(certPEM) == 0 || len(keyPEM) == 0 {
-		return tls.Certificate{}, false
-	}
-	cert, err := tls.X509KeyPair(certPEM, keyPEM)
-	return cert, err == nil
-}
-
-// generate makes a self-signed pair of the given key type and persists it
-// under the given keys. A pair that cannot be persisted is still returned and
-// is regenerated at the next start.
-func generate(store CertStore, hosts []string, key pqtls.KeyType, certKey, keyKey string) (tls.Certificate, error) {
-	cfg := pqtls.DefaultCertConfig(hosts...)
-	cfg.Key = key
-	certPEM, keyPEM, err := pqtls.GenerateSelfSigned(cfg)
-	if err != nil {
-		return tls.Certificate{}, fmt.Errorf("webui: self-signed %v cert: %w", key, err)
-	}
-	if err := store.Set(certKey, certPEM); err != nil {
-		println("[web] WARNING: could not persist TLS cert:", err.Error())
-	}
-	if err := store.Set(keyKey, keyPEM); err != nil {
-		println("[web] WARNING: could not persist TLS key:", err.Error())
-	}
-	return tls.X509KeyPair(certPEM, keyPEM)
-}
-
-// selfSigned reports whether the leaf of cert signed itself.
-func selfSigned(cert tls.Certificate) bool {
-	if len(cert.Certificate) == 0 {
-		return false
-	}
-	leaf, err := x509.ParseCertificate(cert.Certificate[0])
-	return err == nil && leaf.CheckSignatureFrom(leaf) == nil
+	return provision(store, hosts, true)
 }
 
 // SetCertificate validates a PEM certificate/key pair and stores it, replacing
@@ -131,19 +107,8 @@ func selfSigned(cert tls.Certificate) bool {
 // entry point for operator certificate upload; a PQ-only deployment uploads
 // an ML-DSA pair here.
 func SetCertificate(store CertStore, certPEM, keyPEM []byte) error {
-	if _, err := tls.X509KeyPair(certPEM, keyPEM); err != nil {
-		return fmt.Errorf("webui: invalid certificate/key pair: %w", err)
-	}
-	if err := store.Set(keyTLSCert, certPEM); err != nil {
-		return fmt.Errorf("webui: store cert: %w", err)
-	}
-	if err := store.Set(keyTLSKey, keyPEM); err != nil {
-		return fmt.Errorf("webui: store key: %w", err)
-	}
-	for _, k := range []string{keyTLSCertMLDSA, keyTLSKeyMLDSA} {
-		if err := store.Set(k, nil); err != nil {
-			return fmt.Errorf("webui: clear ML-DSA cert: %w", err)
-		}
+	if err := pqtls.Install(deviceConfig(store, nil, true), certPEM, keyPEM); err != nil {
+		return fmt.Errorf("webui: %w", err)
 	}
 	return nil
 }

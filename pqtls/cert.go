@@ -55,6 +55,9 @@ func (k KeyType) String() string {
 	}
 }
 
+// PostQuantum reports whether k is an ML-DSA key.
+func (k KeyType) PostQuantum() bool { return k >= MLDSA44 && k <= MLDSA87 }
+
 func (k KeyType) known() bool { return k >= ECDSAP384 && k <= RSA }
 
 func (k KeyType) generate() (crypto.Signer, error) {
