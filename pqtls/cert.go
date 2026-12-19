@@ -22,13 +22,17 @@ import (
 // KeyType is the key of a generated device certificate.
 type KeyType int
 
-// The generated key types. ECDSAP384 is the classical leg (P-256 is not used
-// for new keys); the ML-DSA sets trade handshake size and time for strength.
+// The key types. ECDSAP384 is the classical leg (P-256 is not used for new
+// keys); the ML-DSA sets trade handshake size and time for strength.
+// ECDSAP256 and RSA are never generated: they name the keys of certificates
+// an operator installs, so that a build can allow them in [Config.Keys].
 const (
 	ECDSAP384 KeyType = iota
 	MLDSA44
 	MLDSA65
 	MLDSA87
+	ECDSAP256
+	RSA
 )
 
 // String returns the algorithm name.
@@ -42,10 +46,16 @@ func (k KeyType) String() string {
 		return "ML-DSA-65"
 	case MLDSA87:
 		return "ML-DSA-87"
+	case ECDSAP256:
+		return "ECDSA-P256"
+	case RSA:
+		return "RSA"
 	default:
 		return fmt.Sprintf("KeyType(%d)", int(k))
 	}
 }
+
+func (k KeyType) known() bool { return k >= ECDSAP384 && k <= RSA }
 
 func (k KeyType) generate() (crypto.Signer, error) {
 	switch k {
@@ -58,7 +68,7 @@ func (k KeyType) generate() (crypto.Signer, error) {
 	case MLDSA87:
 		return mldsa.GenerateKey(mldsa.MLDSA87())
 	default:
-		return nil, fmt.Errorf("pqtls: unknown key type %v", k)
+		return nil, fmt.Errorf("pqtls: cannot generate a %v key", k)
 	}
 }
 
