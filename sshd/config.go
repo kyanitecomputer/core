@@ -9,6 +9,8 @@ import (
 	"slices"
 
 	gossh "golang.org/x/crypto/ssh"
+
+	"src.kyanite.computer/core/cryptopolicy"
 )
 
 // Host key algorithms a [Config] can enable.
@@ -31,72 +33,85 @@ const (
 // RSA algorithm to [Config.PublicKeyAlgorithms].
 const RSAMinBits = 3072
 
-// Config selects the algorithms the server offers. The zero value is not
-// useful; start from [DefaultConfig] or call [Config.Normalize].
+// Key exchange methods beyond the ones x/crypto names.
+const (
+	// KeyExchangeMLKEM1024P384 is mlkem1024nistp384-sha384 of RFC 10042, the
+	// CNSA 2.0 pair. x/crypto does not implement it yet; [DefaultKeyExchanges]
+	// lists it once SupportedAlgorithms does.
+	KeyExchangeMLKEM1024P384 = "mlkem1024nistp384-sha384"
+)
+
+// Config selects what a build allows. The zero value is not useful; start from
+// [DefaultConfig] or call [Config.Normalize].
+//
+// Each list is in tiers from the strongest (see [cryptopolicy]). A [Server]
+// starts at level 0, the first tier of every list, and [Server.SetLevel]
+// opens the weaker tiers, never more than the build lists. A list with fewer
+// tiers than the level stays at its weakest.
 type Config struct {
-	// KeyExchanges are the post-quantum hybrid key exchanges, in preference
-	// order. Empty means [DefaultKeyExchanges]. The client's order decides
-	// in the end.
-	KeyExchanges []string
-
-	// AllowClassical additionally accepts ClassicalKeyExchanges, for clients
-	// with no post-quantum key exchange (OpenSSH before 9.0 has none). Off
-	// by default so that a scan sees only hybrid key exchange, and sshd
-	// clients from OpenSSH 10.1 on warn about the rest.
-	AllowClassical bool
-
-	// ClassicalKeyExchanges is what AllowClassical adds. Empty means
-	// [DefaultClassicalKeyExchanges].
-	ClassicalKeyExchanges []string
+	// KeyExchanges are the key exchanges. The first tier must hold
+	// post-quantum hybrids only, so that a scan of the device sees nothing
+	// else; later tiers may hold classical ones, for clients with no hybrid
+	// key exchange (OpenSSH before 9.0 has none; OpenSSH clients from 10.1 on
+	// warn about the rest). The client's order decides within a tier.
+	// Empty means [DefaultKeyExchanges].
+	KeyExchanges cryptopolicy.Tiers[string]
 
 	// Ciphers are the transport ciphers. Empty means [DefaultCiphers].
-	Ciphers []string
+	Ciphers cryptopolicy.Tiers[string]
 
 	// MACs are the MACs used by non-AEAD ciphers. Empty means [DefaultMACs].
-	MACs []string
+	MACs cryptopolicy.Tiers[string]
 
 	// HostKeys are the host key algorithms to generate, persist and offer.
+	// Every one listed is generated at the first start, whatever the level.
 	// Empty means [DefaultHostKeys].
-	HostKeys []string
+	HostKeys cryptopolicy.Tiers[string]
 
 	// PublicKeyAlgorithms are the user key algorithms accepted for public key
-	// authentication. Empty means [DefaultPublicKeyAlgorithms].
+	// authentication. They are not part of the downgrade levels. Empty means
+	// [DefaultPublicKeyAlgorithms].
 	PublicKeyAlgorithms []string
 }
 
-// pqKeyExchanges is what [Config.KeyExchanges] may contain.
-var pqKeyExchanges = []string{gossh.KeyExchangeMLKEM768X25519}
+// pqKeyExchanges is what the first tier of [Config.KeyExchanges] may contain.
+var pqKeyExchanges = []string{gossh.KeyExchangeMLKEM768X25519, KeyExchangeMLKEM1024P384}
 
-// DefaultKeyExchanges returns the hybrid key exchanges offered by default.
-// x/crypto implements only mlkem768x25519-sha256. It has neither OpenSSH's
-// sntrup761x25519-sha512 nor the P-384 ML-KEM-1024 exchange of
-// draft-ietf-sshm-mlkem-hybrid-kex.
-func DefaultKeyExchanges() []string {
-	return []string{gossh.KeyExchangeMLKEM768X25519}
+// DefaultKeyExchanges returns the allowed key exchanges. The first tier is the
+// hybrid mlkem768x25519-sha256 and, when x/crypto implements it, the P-384
+// ML-KEM-1024 exchange of RFC 10042. The second is X25519 and ECDH P-384.
+// x/crypto has neither OpenSSH's sntrup761x25519-sha512 nor, as of v0.62, the
+// P-384 exchange.
+func DefaultKeyExchanges() cryptopolicy.Tiers[string] {
+	pq := []string{gossh.KeyExchangeMLKEM768X25519}
+	if slices.Contains(gossh.SupportedAlgorithms().KeyExchanges, KeyExchangeMLKEM1024P384) {
+		pq = append(pq, KeyExchangeMLKEM1024P384)
+	}
+	return cryptopolicy.Tiers[string]{
+		pq,
+		{gossh.KeyExchangeCurve25519, gossh.KeyExchangeECDHP384},
+	}
 }
 
-// DefaultClassicalKeyExchanges returns the key exchanges AllowClassical adds.
-func DefaultClassicalKeyExchanges() []string {
-	return []string{gossh.KeyExchangeCurve25519, gossh.KeyExchangeECDHP384}
-}
-
-// DefaultCiphers returns the AEAD ciphers offered by default. The CTR
+// DefaultCiphers returns the AEAD ciphers allowed by default. The CTR
 // ciphers and the MAC negotiation they need are left out.
-func DefaultCiphers() []string {
-	return []string{gossh.CipherAES256GCM, gossh.CipherChaCha20Poly1305, gossh.CipherAES128GCM}
+func DefaultCiphers() cryptopolicy.Tiers[string] {
+	return cryptopolicy.Tiers[string]{{gossh.CipherAES256GCM, gossh.CipherChaCha20Poly1305, gossh.CipherAES128GCM}}
 }
 
-// DefaultMACs returns the MACs offered for non-AEAD ciphers, encrypt-then-MAC
+// DefaultMACs returns the MACs allowed for non-AEAD ciphers, encrypt-then-MAC
 // only.
-func DefaultMACs() []string {
-	return []string{gossh.HMACSHA512ETM, gossh.HMACSHA256ETM}
+func DefaultMACs() cryptopolicy.Tiers[string] {
+	return cryptopolicy.Tiers[string]{{gossh.HMACSHA512ETM, gossh.HMACSHA256ETM}}
 }
 
-// DefaultHostKeys returns the host key algorithms offered by default: P-384,
-// the ML-DSA-44 Ed25519 composite and ML-DSA-65. Clients today pick P-384
-// because OpenSSH lists the others last; newer ones will pick the composite.
-func DefaultHostKeys() []string {
-	return []string{HostKeyECDSAP384, HostKeyMLDSA44Ed25519, HostKeyMLDSA65}
+// DefaultHostKeys returns the host key algorithms allowed by default: P-384,
+// the ML-DSA-44 Ed25519 composite and ML-DSA-65, in one tier because a client
+// that knows only one of them must still reach the device. Clients today pick
+// P-384 because OpenSSH lists the others last; newer ones will pick the
+// composite.
+func DefaultHostKeys() cryptopolicy.Tiers[string] {
+	return cryptopolicy.Tiers[string]{{HostKeyECDSAP384, HostKeyMLDSA44Ed25519, HostKeyMLDSA65}}
 }
 
 // DefaultPublicKeyAlgorithms returns the user key algorithms accepted by
@@ -111,7 +126,7 @@ func DefaultPublicKeyAlgorithms() []string {
 	}
 }
 
-// DefaultConfig returns the strict configuration.
+// DefaultConfig returns the default configuration.
 func DefaultConfig() Config {
 	var c Config
 	c.Normalize()
@@ -122,9 +137,6 @@ func DefaultConfig() Config {
 func (c *Config) Normalize() {
 	if len(c.KeyExchanges) == 0 {
 		c.KeyExchanges = DefaultKeyExchanges()
-	}
-	if len(c.ClassicalKeyExchanges) == 0 {
-		c.ClassicalKeyExchanges = DefaultClassicalKeyExchanges()
 	}
 	if len(c.Ciphers) == 0 {
 		c.Ciphers = DefaultCiphers()
@@ -148,27 +160,34 @@ var ErrInvalidConfig = errors.New("sshd: invalid config")
 // does not implement, which would turn a typo into a server nobody can reach.
 func (c Config) validate() error {
 	supported := gossh.SupportedAlgorithms()
-	for _, kex := range c.KeyExchanges {
+	for name, t := range map[string]cryptopolicy.Tiers[string]{
+		"key exchanges": c.KeyExchanges, "ciphers": c.Ciphers, "MACs": c.MACs, "host keys": c.HostKeys,
+	} {
+		if err := t.Validate(); err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrInvalidConfig, name, err)
+		}
+	}
+	for _, kex := range c.KeyExchanges[0] {
 		if !slices.Contains(pqKeyExchanges, kex) {
-			return fmt.Errorf("%w: key exchange %q is not post-quantum", ErrInvalidConfig, kex)
+			return fmt.Errorf("%w: key exchange %q in the first tier is not post-quantum", ErrInvalidConfig, kex)
 		}
 	}
-	for _, kex := range c.ClassicalKeyExchanges {
-		if slices.Contains(pqKeyExchanges, kex) || !slices.Contains(supported.KeyExchanges, kex) {
-			return fmt.Errorf("%w: unsupported classical key exchange %q", ErrInvalidConfig, kex)
+	for _, kex := range c.KeyExchanges.Allowed() {
+		if !slices.Contains(supported.KeyExchanges, kex) {
+			return fmt.Errorf("%w: unsupported key exchange %q", ErrInvalidConfig, kex)
 		}
 	}
-	for _, cipher := range c.Ciphers {
+	for _, cipher := range c.Ciphers.Allowed() {
 		if !slices.Contains(supported.Ciphers, cipher) {
 			return fmt.Errorf("%w: unsupported cipher %q", ErrInvalidConfig, cipher)
 		}
 	}
-	for _, mac := range c.MACs {
+	for _, mac := range c.MACs.Allowed() {
 		if !slices.Contains(supported.MACs, mac) {
 			return fmt.Errorf("%w: unsupported MAC %q", ErrInvalidConfig, mac)
 		}
 	}
-	for _, alg := range c.HostKeys {
+	for _, alg := range c.HostKeys.Allowed() {
 		if _, ok := hostKeyKinds[alg]; !ok {
 			return fmt.Errorf("%w: unsupported host key algorithm %q", ErrInvalidConfig, alg)
 		}
@@ -179,13 +198,4 @@ func (c Config) validate() error {
 		}
 	}
 	return nil
-}
-
-// kexList returns the key exchanges for a normalized, valid config.
-func (c Config) kexList() []string {
-	out := slices.Clone(c.KeyExchanges)
-	if c.AllowClassical {
-		out = append(out, c.ClassicalKeyExchanges...)
-	}
-	return out
 }
