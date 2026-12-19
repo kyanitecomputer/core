@@ -179,11 +179,9 @@ func TestHandshakeKeyExchange(t *testing.T) {
 }
 
 func TestHandshakeHostKey(t *testing.T) {
-	both := DefaultConfig()
-	ed := DefaultConfig()
-	ed.HostKeys = []string{HostKeyEd25519}
-	all := DefaultConfig()
-	all.HostKeys = []string{HostKeyECDSAP384, HostKeyMLDSA44Ed25519, HostKeyEd25519}
+	def := DefaultConfig()
+	p384 := DefaultConfig()
+	p384.HostKeys = []string{HostKeyECDSAP384}
 
 	tests := []struct {
 		name    string
@@ -192,14 +190,13 @@ func TestHandshakeHostKey(t *testing.T) {
 		want    string
 		refused bool
 	}{
-		{name: "default/client default prefers P-384", server: both, want: gossh.KeyAlgoECDSA384},
-		{name: "default/composite only", server: both, algos: []string{gossh.KeyAlgoMLDSA44Ed25519}, want: gossh.KeyAlgoMLDSA44Ed25519},
-		{name: "default/P-384 only", server: both, algos: []string{gossh.KeyAlgoECDSA384}, want: gossh.KeyAlgoECDSA384},
-		{name: "default/Ed25519 not offered", server: both, algos: []string{gossh.KeyAlgoED25519}, refused: true},
-		{name: "default/P-256 not offered", server: both, algos: []string{gossh.KeyAlgoECDSA256}, refused: true},
-		{name: "Ed25519 only server", server: ed, algos: []string{gossh.KeyAlgoED25519}, want: gossh.KeyAlgoED25519},
-		{name: "Ed25519 only server/P-384 client", server: ed, algos: []string{gossh.KeyAlgoECDSA384}, refused: true},
-		{name: "all three/Ed25519", server: all, algos: []string{gossh.KeyAlgoED25519}, want: gossh.KeyAlgoED25519},
+		{name: "default/client default prefers P-384", server: def, want: gossh.KeyAlgoECDSA384},
+		{name: "default/composite only", server: def, algos: []string{gossh.KeyAlgoMLDSA44Ed25519}, want: gossh.KeyAlgoMLDSA44Ed25519},
+		{name: "default/ML-DSA-65 only", server: def, algos: []string{gossh.KeyAlgoMLDSA65}, want: gossh.KeyAlgoMLDSA65},
+		{name: "default/P-384 only", server: def, algos: []string{gossh.KeyAlgoECDSA384}, want: gossh.KeyAlgoECDSA384},
+		{name: "default/Ed25519 not offered", server: def, algos: []string{gossh.KeyAlgoED25519}, refused: true},
+		{name: "default/P-256 not offered", server: def, algos: []string{gossh.KeyAlgoECDSA256}, refused: true},
+		{name: "P-384 only server/ML-DSA-65 client", server: p384, algos: []string{gossh.KeyAlgoMLDSA65}, refused: true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -316,7 +313,7 @@ func TestPublicKeyAuth(t *testing.T) {
 func TestHostKeysPersist(t *testing.T) {
 	store := memStore{}
 	cfg := DefaultConfig()
-	cfg.HostKeys = []string{HostKeyECDSAP384, HostKeyMLDSA44Ed25519, HostKeyEd25519}
+	cfg.HostKeys = []string{HostKeyECDSAP384, HostKeyMLDSA44Ed25519, HostKeyMLDSA65}
 	first := newServer(t, store, cfg)
 	second := newServer(t, store, cfg)
 
@@ -337,23 +334,8 @@ func TestHostKeysPersist(t *testing.T) {
 	}
 }
 
-func TestLegacyEd25519HostKeyStillLoads(t *testing.T) {
-	_, legacy, _ := ed25519.GenerateKey(rand.Reader)
-	store := memStore{keyHostKey: []byte(legacy)}
-	cfg := DefaultConfig()
-	cfg.HostKeys = []string{HostKeyEd25519}
-	srv := newServer(t, store, cfg)
-	r := handshake(t, srv, &gossh.ClientConfig{HostKeyAlgorithms: []string{gossh.KeyAlgoED25519}})
-	if r.clientErr != nil {
-		t.Fatalf("handshake: %v", r.clientErr)
-	}
-	if got := r.hostKey.Marshal(); string(got) != string(signerOf(t, legacy).PublicKey().Marshal()) {
-		t.Fatal("stored Ed25519 host key was replaced")
-	}
-}
-
 func TestCorruptHostKeyIsAnError(t *testing.T) {
-	for _, algo := range []string{HostKeyECDSAP384, HostKeyMLDSA44Ed25519, HostKeyEd25519} {
+	for _, algo := range []string{HostKeyECDSAP384, HostKeyMLDSA44Ed25519, HostKeyMLDSA65} {
 		t.Run(algo, func(t *testing.T) {
 			cfg := DefaultConfig()
 			cfg.HostKeys = []string{algo}

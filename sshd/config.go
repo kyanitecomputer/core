@@ -22,9 +22,9 @@ const (
 	// A signature is only valid if both halves are.
 	HostKeyMLDSA44Ed25519 = gossh.KeyAlgoMLDSA44Ed25519
 
-	// HostKeyEd25519 is the pre-existing host key type, kept for devices whose
-	// operators have it in known_hosts. Off by default.
-	HostKeyEd25519 = gossh.KeyAlgoED25519
+	// HostKeyMLDSA65 is ML-DSA-65 alone, for clients that verify it without
+	// the Ed25519 half.
+	HostKeyMLDSA65 = gossh.KeyAlgoMLDSA65
 )
 
 // RSAMinBits is the smallest RSA user key accepted when an operator adds an
@@ -92,11 +92,11 @@ func DefaultMACs() []string {
 	return []string{gossh.HMACSHA512ETM, gossh.HMACSHA256ETM}
 }
 
-// DefaultHostKeys returns the host key algorithms offered by default: P-384
-// and the ML-DSA-44 Ed25519 composite. Clients today pick P-384 because
-// OpenSSH lists the composite last; newer ones will pick the composite.
+// DefaultHostKeys returns the host key algorithms offered by default: P-384,
+// the ML-DSA-44 Ed25519 composite and ML-DSA-65. Clients today pick P-384
+// because OpenSSH lists the others last; newer ones will pick the composite.
 func DefaultHostKeys() []string {
-	return []string{HostKeyECDSAP384, HostKeyMLDSA44Ed25519}
+	return []string{HostKeyECDSAP384, HostKeyMLDSA44Ed25519, HostKeyMLDSA65}
 }
 
 // DefaultPublicKeyAlgorithms returns the user key algorithms accepted by

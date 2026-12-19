@@ -6,8 +6,8 @@ package sshd
 import (
 	"crypto"
 	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/x509"
 	"errors"
@@ -25,8 +25,7 @@ type hostKeyKind struct {
 	parse    func([]byte) (crypto.Signer, error)
 }
 
-// hostKeyKinds maps a host key algorithm to its storage. The Ed25519 slot and
-// encoding are the ones earlier versions wrote, so an existing key still loads.
+// hostKeyKinds maps a host key algorithm to its storage.
 var hostKeyKinds = map[string]hostKeyKind{
 	HostKeyECDSAP384: {
 		slot:     "ssh.host_key_ecdsa_p384",
@@ -62,24 +61,24 @@ var hostKeyKinds = map[string]hostKeyKind{
 			return gossh.NewCompositePrivateKey(gossh.KeyAlgoMLDSA44Ed25519, b)
 		},
 	},
-	HostKeyEd25519: {
-		slot: keyHostKey,
+	HostKeyMLDSA65: {
+		slot: "ssh.host_key_mldsa65",
 		generate: func() (crypto.Signer, error) {
-			_, priv, err := ed25519.GenerateKey(rand.Reader)
-			return priv, err
+			return mldsa.GenerateKey(mldsa.MLDSA65())
 		},
 		marshal: func(k crypto.Signer) ([]byte, error) {
-			priv, ok := k.(ed25519.PrivateKey)
-			if !ok {
-				return nil, fmt.Errorf("unexpected key type %T", k)
-			}
-			return []byte(priv), nil
+			return x509.MarshalPKCS8PrivateKey(k)
 		},
 		parse: func(b []byte) (crypto.Signer, error) {
-			if len(b) != ed25519.PrivateKeySize {
-				return nil, fmt.Errorf("corrupt host key (len %d)", len(b))
+			k, err := x509.ParsePKCS8PrivateKey(b)
+			if err != nil {
+				return nil, err
 			}
-			return ed25519.PrivateKey(b), nil
+			mk, ok := k.(*mldsa.PrivateKey)
+			if !ok || mk.PublicKey().Parameters() != mldsa.MLDSA65() {
+				return nil, errors.New("not an ML-DSA-65 key")
+			}
+			return mk, nil
 		},
 	},
 }
