@@ -10,15 +10,17 @@
 // The server is post-quantum by default (see [Config]): key exchange is
 // mlkem768x25519-sha256 only, so a client without a hybrid key exchange is
 // refused unless [Config.AllowClassical] is set, and the ciphers are AEAD
-// only. The host keys are ECDSA P-384 and the ssh-mldsa44-ed25519 composite;
-// OpenSSH 10.6 and later can verify both, older releases the first.
+// only. The host keys are ECDSA P-384, the ssh-mldsa44-ed25519 composite and
+// ssh-mldsa-65; OpenSSH 10.6 and later can verify the first two, older
+// releases the first. The fingerprint of a device that was on an earlier
+// release (Ed25519 host key) changes once, and clients must accept it.
 //
 // # Host Keys
 //
 // On first boot each configured host key is generated using crypto/rand and
 // stored in the KV store ("ssh.host_key_ecdsa_p384" as PKCS#8,
 // "ssh.host_key_mldsa44_ed25519" as the 64 byte composite private key, and
-// "ssh.host_key" as the raw 64-byte Ed25519 key). On subsequent boots the keys
+// "ssh.host_key_mldsa65" as PKCS#8). On subsequent boots the keys
 // are loaded from the store, providing a stable server identity.
 //
 // # Authentication
@@ -68,9 +70,8 @@ type KeyStore interface {
 // session.  It should block until the session ends.
 type ShellFunc func(rw io.ReadWriter)
 
-// KV keys used by this package. The other host key slots are in hostKeyKinds.
+// KV keys used by this package. The host key slots are in hostKeyKinds.
 const (
-	keyHostKey      = "ssh.host_key"        // raw 64-byte Ed25519 private key
 	keyPassword     = "ssh.password"        // plaintext password (default "admin")
 	keyAuthorizedKs = "ssh.authorized_keys" // newline-separated base64 public keys
 )
