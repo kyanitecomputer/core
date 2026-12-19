@@ -29,12 +29,18 @@ var ErrInvalidSpec = errors.New("supervise: invalid spec")
 // whose name another child of the supervisor already has.
 var ErrDuplicateChild = errors.New("supervise: duplicate child name")
 
+// ErrUnknownChild is wrapped by the error [Supervisor.Stop] returns for a name
+// that no child of the supervisor has.
+var ErrUnknownChild = errors.New("supervise: unknown child")
+
 // Config describes a [Supervisor]. Start from [DefaultConfig], change what the
 // platform needs and pass it to [New], which calls [Config.Normalize].
 type Config struct {
 	// Strategy is the restart strategy. The zero value is [OneForOne].
 	Strategy Strategy
-	// Intensity bounds restarts per child. The zero value disables the limit.
+	// Intensity bounds restarts: per child under OneForOne, per supervisor
+	// under OneForAll and RestForOne, where a group restart counts once. The
+	// zero value disables the limit.
 	Intensity Intensity
 	// DefaultShutdown is the shutdown grace of a child whose Spec leaves
 	// Shutdown zero. Zero means [DefaultShutdown].

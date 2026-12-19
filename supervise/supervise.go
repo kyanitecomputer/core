@@ -134,7 +134,8 @@ func duplicateChild(name string) error {
 
 // Stop cancels the named child and prevents it from restarting. It waits for
 // the loop to accept the request (not for the child to exit) and gives up when
-// ctx is done. It returns an error if no active child has that name, or
+// ctx is done. It returns an error wrapping [ErrUnknownChild] if no child has
+// that name (stopping a child that already finished is a no-op), or
 // [ErrShutdown] if the supervisor is not running. Stop is only meaningful after
 // [Supervisor.Run] has started.
 func (s *Supervisor) Stop(ctx context.Context, name string) error {
