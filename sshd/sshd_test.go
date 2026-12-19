@@ -13,11 +13,16 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
+
+	"src.kyanite.computer/core/cryptopolicy"
 )
 
 // memStore is an in-memory KeyStore.
@@ -97,7 +102,7 @@ func handshake(t testing.TB, srv *Server, cc *gossh.ClientConfig) result {
 	go func() {
 		defer close(done)
 		defer sConn.Close()
-		conn, chans, reqs, err := gossh.NewServerConn(sConn, srv.cfg)
+		conn, chans, reqs, err := gossh.NewServerConn(sConn, srv.config())
 		if err != nil {
 			r.serverErr = err
 			return
@@ -129,13 +134,11 @@ func handshake(t testing.TB, srv *Server, cc *gossh.ClientConfig) result {
 }
 
 func TestHandshakeKeyExchange(t *testing.T) {
-	strict := DefaultConfig()
-	lenient := DefaultConfig()
-	lenient.AllowClassical = true
+	const strict, lenient cryptopolicy.Level = 0, 1
 
 	tests := []struct {
 		name    string
-		server  Config
+		server  cryptopolicy.Level
 		kex     []string
 		want    string
 		refused bool
@@ -149,15 +152,18 @@ func TestHandshakeKeyExchange(t *testing.T) {
 		{name: "strict/ecdh P-384 only", server: strict, kex: []string{gossh.KeyExchangeECDHP384}, refused: true},
 		{name: "strict/ecdh P-256 only", server: strict, kex: []string{gossh.KeyExchangeECDHP256}, refused: true},
 		{name: "strict/dh group14 only", server: strict, kex: []string{gossh.KeyExchangeDH14SHA256}, refused: true},
-		{name: "classical allowed/curve25519 only", server: lenient, kex: []string{gossh.KeyExchangeCurve25519}, want: gossh.KeyExchangeCurve25519},
-		{name: "classical allowed/ecdh P-384 only", server: lenient, kex: []string{gossh.KeyExchangeECDHP384}, want: gossh.KeyExchangeECDHP384},
-		{name: "classical allowed/ecdh P-256 only", server: lenient, kex: []string{gossh.KeyExchangeECDHP256}, refused: true},
-		{name: "classical allowed/client default still hybrid", server: lenient, want: gossh.KeyExchangeMLKEM768X25519},
+		{name: "downgraded/curve25519 only", server: lenient, kex: []string{gossh.KeyExchangeCurve25519}, want: gossh.KeyExchangeCurve25519},
+		{name: "downgraded/ecdh P-384 only", server: lenient, kex: []string{gossh.KeyExchangeECDHP384}, want: gossh.KeyExchangeECDHP384},
+		{name: "downgraded/ecdh P-256 only", server: lenient, kex: []string{gossh.KeyExchangeECDHP256}, refused: true},
+		{name: "downgraded/client default still hybrid", server: lenient, want: gossh.KeyExchangeMLKEM768X25519},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			srv := newServer(t, memStore{}, tc.server)
+			srv := newServer(t, memStore{}, DefaultConfig())
+			if err := srv.SetLevel(tc.server); err != nil {
+				t.Fatal(err)
+			}
 			r := handshake(t, srv, &gossh.ClientConfig{KeyExchanges: tc.kex})
 			if tc.refused {
 				if r.clientErr == nil || r.serverErr == nil {
@@ -181,7 +187,7 @@ func TestHandshakeKeyExchange(t *testing.T) {
 func TestHandshakeHostKey(t *testing.T) {
 	def := DefaultConfig()
 	p384 := DefaultConfig()
-	p384.HostKeys = []string{HostKeyECDSAP384}
+	p384.HostKeys = cryptopolicy.Tiers[string]{{HostKeyECDSAP384}}
 
 	tests := []struct {
 		name    string
@@ -262,7 +268,7 @@ func authorize(keys ...gossh.PublicKey) memStore {
 	return memStore{keyAuthorizedKs: []byte(strings.Join(lines, "\n"))}
 }
 
-func signerOf(t *testing.T, key any) gossh.Signer {
+func signerOf(t testing.TB, key any) gossh.Signer {
 	t.Helper()
 	s, err := gossh.NewSignerFromKey(key)
 	if err != nil {
@@ -313,16 +319,16 @@ func TestPublicKeyAuth(t *testing.T) {
 func TestHostKeysPersist(t *testing.T) {
 	store := memStore{}
 	cfg := DefaultConfig()
-	cfg.HostKeys = []string{HostKeyECDSAP384, HostKeyMLDSA44Ed25519, HostKeyMLDSA65}
+	cfg.HostKeys = cryptopolicy.Tiers[string]{{HostKeyECDSAP384, HostKeyMLDSA44Ed25519, HostKeyMLDSA65}}
 	first := newServer(t, store, cfg)
 	second := newServer(t, store, cfg)
 
-	for _, algo := range cfg.HostKeys {
+	for _, algo := range cfg.HostKeys.Allowed() {
 		if len(store[hostKeyKinds[algo].slot]) == 0 {
 			t.Errorf("%s: host key not persisted", algo)
 		}
 	}
-	for _, algo := range cfg.HostKeys {
+	for _, algo := range cfg.HostKeys.Allowed() {
 		a := handshake(t, first, &gossh.ClientConfig{HostKeyAlgorithms: []string{algo}})
 		b := handshake(t, second, &gossh.ClientConfig{HostKeyAlgorithms: []string{algo}})
 		if a.clientErr != nil || b.clientErr != nil {
@@ -338,7 +344,7 @@ func TestCorruptHostKeyIsAnError(t *testing.T) {
 	for _, algo := range []string{HostKeyECDSAP384, HostKeyMLDSA44Ed25519, HostKeyMLDSA65} {
 		t.Run(algo, func(t *testing.T) {
 			cfg := DefaultConfig()
-			cfg.HostKeys = []string{algo}
+			cfg.HostKeys = cryptopolicy.Tiers[string]{{algo}}
 			store := memStore{hostKeyKinds[algo].slot: []byte("garbage")}
 			if _, err := NewWithConfig(store, nil, cfg); err == nil {
 				t.Fatal("NewWithConfig accepted a corrupt host key")
@@ -355,12 +361,28 @@ func TestConfigValidation(t *testing.T) {
 		name string
 		edit func(*Config)
 	}{
-		{"classical key exchange in KeyExchanges", func(c *Config) { c.KeyExchanges = []string{gossh.KeyExchangeCurve25519} }},
-		{"PQ key exchange in ClassicalKeyExchanges", func(c *Config) { c.ClassicalKeyExchanges = []string{gossh.KeyExchangeMLKEM768X25519} }},
-		{"unknown classical key exchange", func(c *Config) { c.ClassicalKeyExchanges = []string{"nope"} }},
-		{"unknown cipher", func(c *Config) { c.Ciphers = []string{"nope"} }},
-		{"unknown MAC", func(c *Config) { c.MACs = []string{"nope"} }},
-		{"unknown host key", func(c *Config) { c.HostKeys = []string{"nope"} }},
+		{"classical key exchange in the first tier", func(c *Config) {
+			c.KeyExchanges = cryptopolicy.Tiers[string]{{gossh.KeyExchangeCurve25519}}
+		}},
+		{"mixed first tier", func(c *Config) {
+			c.KeyExchanges = cryptopolicy.Tiers[string]{{gossh.KeyExchangeMLKEM768X25519, gossh.KeyExchangeCurve25519}}
+		}},
+		{"unknown key exchange in a later tier", func(c *Config) {
+			c.KeyExchanges = cryptopolicy.Tiers[string]{{gossh.KeyExchangeMLKEM768X25519}, {"nope"}}
+		}},
+		{"key exchange in two tiers", func(c *Config) {
+			c.KeyExchanges = cryptopolicy.Tiers[string]{{gossh.KeyExchangeMLKEM768X25519}, {gossh.KeyExchangeMLKEM768X25519}}
+		}},
+		{"empty tier", func(c *Config) {
+			c.Ciphers = cryptopolicy.Tiers[string]{{gossh.CipherAES256GCM}, {}}
+		}},
+		{"unknown cipher", func(c *Config) { c.Ciphers = cryptopolicy.Tiers[string]{{"nope"}} }},
+		{"unknown cipher in a later tier", func(c *Config) {
+			c.Ciphers = cryptopolicy.Tiers[string]{{gossh.CipherAES256GCM}, {"nope"}}
+		}},
+		{"unknown MAC", func(c *Config) { c.MACs = cryptopolicy.Tiers[string]{{"nope"}} }},
+		{"unknown host key", func(c *Config) { c.HostKeys = cryptopolicy.Tiers[string]{{"nope"}} }},
+		{"Ed25519 host key", func(c *Config) { c.HostKeys = cryptopolicy.Tiers[string]{{gossh.KeyAlgoED25519}} }},
 		{"unknown public key algorithm", func(c *Config) { c.PublicKeyAlgorithms = []string{"nope"} }},
 	}
 	for _, tc := range tests {
@@ -379,11 +401,160 @@ func TestNormalizeIsIdempotent(t *testing.T) {
 	a.Normalize()
 	b := a
 	b.Normalize()
-	if strings.Join(a.KeyExchanges, ",") != strings.Join(b.KeyExchanges, ",") ||
-		strings.Join(a.HostKeys, ",") != strings.Join(b.HostKeys, ",") {
+	if !reflect.DeepEqual(a, b) {
 		t.Fatalf("Normalize changed a normalized config: %+v vs %+v", a, b)
 	}
-	if got := DefaultConfig(); got.AllowClassical || len(got.KeyExchanges) != 1 {
-		t.Fatalf("DefaultConfig = %+v, want strict with one hybrid key exchange", got)
+	if got := DefaultConfig(); len(got.KeyExchanges) != 2 || got.KeyExchanges[0][0] != gossh.KeyExchangeMLKEM768X25519 {
+		t.Fatalf("DefaultConfig = %+v, want a hybrid first tier and a classical second", got)
 	}
+}
+
+func TestSetLevel(t *testing.T) {
+	strictOnly := DefaultConfig()
+	strictOnly.KeyExchanges = cryptopolicy.Tiers[string]{{gossh.KeyExchangeMLKEM768X25519}}
+	tests := []struct {
+		name   string
+		cfg    Config
+		levels int
+		set    cryptopolicy.Level
+		ok     bool
+	}{
+		{"default, same level", DefaultConfig(), 2, 0, true},
+		{"default, downgrade", DefaultConfig(), 2, 1, true},
+		{"default, past the allowed set", DefaultConfig(), 2, 2, false},
+		{"default, negative", DefaultConfig(), 2, -1, false},
+		{"strict build, no downgrade", strictOnly, 1, 1, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newServer(t, memStore{}, tc.cfg)
+			if srv.Levels() != tc.levels {
+				t.Fatalf("Levels() = %d, want %d", srv.Levels(), tc.levels)
+			}
+			err := srv.SetLevel(tc.set)
+			if tc.ok != (err == nil) {
+				t.Fatalf("SetLevel(%d) = %v, want ok=%v", tc.set, err, tc.ok)
+			}
+			if !tc.ok && !errors.Is(err, cryptopolicy.ErrOutsideAllowed) {
+				t.Fatalf("SetLevel error = %v, want ErrOutsideAllowed", err)
+			}
+			want := cryptopolicy.Level(0)
+			if tc.ok {
+				want = tc.set
+			}
+			if srv.Level() != want {
+				t.Fatalf("Level() = %d, want %d", srv.Level(), want)
+			}
+		})
+	}
+}
+
+// TestLevelAppliesToNewConnections moves one server down and up again with a
+// client that has no hybrid key exchange.
+func TestLevelAppliesToNewConnections(t *testing.T) {
+	srv := newServer(t, memStore{}, DefaultConfig())
+	for _, step := range []struct {
+		level cryptopolicy.Level
+		ok    bool
+	}{{0, false}, {1, true}, {0, false}, {1, true}} {
+		if err := srv.SetLevel(step.level); err != nil {
+			t.Fatal(err)
+		}
+		r := handshake(t, srv, &gossh.ClientConfig{KeyExchanges: []string{gossh.KeyExchangeCurve25519}})
+		if (r.clientErr == nil && r.serverErr == nil) != step.ok {
+			t.Fatalf("level %d: client %v, server %v, want ok=%v", step.level, r.clientErr, r.serverErr, step.ok)
+		}
+	}
+}
+
+// TestLevelNarrowsEveryList gives each list a second tier and checks that the
+// client's algorithm is refused at level 0 and accepted at level 1.
+func TestLevelNarrowsEveryList(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Ciphers = cryptopolicy.Tiers[string]{{gossh.CipherAES256GCM}, {gossh.CipherAES128GCM}}
+	cfg.HostKeys = cryptopolicy.Tiers[string]{{HostKeyMLDSA44Ed25519}, {HostKeyECDSAP384}}
+	tests := []struct {
+		name   string
+		client gossh.ClientConfig
+		want   string
+		got    func(result) string
+	}{
+		{"cipher", gossh.ClientConfig{Ciphers: []string{gossh.CipherAES128GCM}}, gossh.CipherAES128GCM,
+			func(r result) string { return r.algs.Read.Cipher }},
+		{"host key", gossh.ClientConfig{HostKeyAlgorithms: []string{gossh.KeyAlgoECDSA384}}, gossh.KeyAlgoECDSA384,
+			func(r result) string { return r.algs.HostKey }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newServer(t, memStore{}, cfg)
+			down := tc.client
+			if r := handshake(t, srv, &down); r.clientErr == nil {
+				t.Fatalf("level 0 accepted %s", tc.name)
+			}
+			if err := srv.SetLevel(1); err != nil {
+				t.Fatal(err)
+			}
+			up := tc.client
+			r := handshake(t, srv, &up)
+			if r.clientErr != nil || r.serverErr != nil || tc.got(r) != tc.want {
+				t.Fatalf("level 1: client %v, server %v, got %q, want %q", r.clientErr, r.serverErr, tc.got(r), tc.want)
+			}
+		})
+	}
+}
+
+func TestLevelConcurrent(t *testing.T) {
+	srv := newServer(t, memStore{}, DefaultConfig())
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Go(func() {
+			for j := range 4 {
+				_ = srv.SetLevel(cryptopolicy.Level((i + j) % 2))
+				r := handshake(t, srv, &gossh.ClientConfig{KeyExchanges: []string{gossh.KeyExchangeMLKEM768X25519}})
+				if r.clientErr != nil || r.serverErr != nil {
+					t.Errorf("handshake failed: client %v, server %v", r.clientErr, r.serverErr)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// TestKeyExchangeMLKEM1024P384 follows x/crypto: the exchange is refused as
+// unsupported until it implements it, then it must be listed by default and
+// negotiable.
+func TestKeyExchangeMLKEM1024P384(t *testing.T) {
+	supported := slices.Contains(gossh.SupportedAlgorithms().KeyExchanges, KeyExchangeMLKEM1024P384)
+	if got := slices.Contains(DefaultKeyExchanges()[0], KeyExchangeMLKEM1024P384); got != supported {
+		t.Fatalf("default lists it = %v, x/crypto supports it = %v", got, supported)
+	}
+	cfg := DefaultConfig()
+	cfg.KeyExchanges = cryptopolicy.Tiers[string]{{KeyExchangeMLKEM1024P384}}
+	srv, err := NewWithConfig(memStore{}, nil, cfg)
+	if !supported {
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("NewWithConfig error = %v, want ErrInvalidConfig", err)
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := handshake(t, srv, &gossh.ClientConfig{KeyExchanges: []string{KeyExchangeMLKEM1024P384}})
+	if r.clientErr != nil || r.algs.KeyExchange != KeyExchangeMLKEM1024P384 {
+		t.Fatalf("handshake: %v, key exchange %q", r.clientErr, r.algs.KeyExchange)
+	}
+}
+
+func FuzzLoadAuthorizedKeys(f *testing.F) {
+	key := signerOf(f, ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))).PublicKey()
+	f.Add([]byte(base64.StdEncoding.EncodeToString(key.Marshal()) + "\n# comment\n\nnot base64"))
+	f.Add([]byte("AAAA"))
+	f.Fuzz(func(t *testing.T, raw []byte) {
+		for _, k := range loadAuthorizedKeys(memStore{keyAuthorizedKs: raw}) {
+			if k == nil {
+				t.Fatal("nil key")
+			}
+		}
+	})
 }

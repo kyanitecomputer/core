@@ -7,13 +7,26 @@
 //
 // # Algorithms
 //
-// The server is post-quantum by default (see [Config]): key exchange is
-// mlkem768x25519-sha256 only, so a client without a hybrid key exchange is
-// refused unless [Config.AllowClassical] is set, and the ciphers are AEAD
-// only. The host keys are ECDSA P-384, the ssh-mldsa44-ed25519 composite and
+// The server is post-quantum by default (see [Config]): at the default level
+// key exchange is mlkem768x25519-sha256 only, so a client without a hybrid key
+// exchange is refused, and the ciphers are AEAD only. The build lists what is
+// allowed; [Server.SetLevel] lets an operator open the weaker tiers at runtime
+// and never more than the build lists. The host keys are ECDSA P-384, the ssh-mldsa44-ed25519 composite and
 // ssh-mldsa-65; OpenSSH 10.6 and later can verify the first two, older
 // releases the first. The fingerprint of a device that was on an earlier
 // release (Ed25519 host key) changes once, and clients must accept it.
+//
+// # Key exchange: mlkem1024nistp384-sha384
+//
+// NOTE: the P-384 ML-KEM-1024 exchange of RFC 10042 is not carried here.
+// x/crypto/ssh has no way to register a key exchange (its table is private and
+// its interface unexported), so carrying it needs a fork of x/crypto. The
+// upstream change is CL 870422 (https://go-review.googlesource.com/c/crypto/+/870422,
+// golang/crypto#394), still open. [KeyExchangeMLKEM1024P384] is already
+// validated against x/crypto and joins [DefaultKeyExchanges] by itself as
+// soon as a release with it is the one in go.mod; until then a [Config] that
+// lists it is rejected. See also golang/go#83733 for the composite host key
+// of the same author.
 //
 // # Host Keys
 //
@@ -57,6 +70,8 @@ import (
 	"strings"
 
 	gossh "golang.org/x/crypto/ssh"
+
+	"src.kyanite.computer/core/cryptopolicy"
 )
 
 // KeyStore is the minimal interface required to persist SSH keys.
@@ -78,7 +93,10 @@ const (
 
 // Server is the SSH management server.
 type Server struct {
-	cfg     *gossh.ServerConfig
+	// cfgs has one configuration per level; a connection takes the one of
+	// the level at its start.
+	cfgs    []*gossh.ServerConfig
+	dial    *cryptopolicy.Dial
 	shellFn ShellFunc
 }
 
@@ -101,22 +119,19 @@ func NewWithConfig(store KeyStore, shellFn ShellFunc, cfg Config) (*Server, erro
 		return nil, err
 	}
 
-	signers := make([]gossh.Signer, 0, len(cfg.HostKeys))
-	for _, algo := range cfg.HostKeys {
+	signers := make(map[string]gossh.Signer, len(cfg.HostKeys.Allowed()))
+	for _, algo := range cfg.HostKeys.Allowed() {
 		signer, err := loadOrGenHostKey(store, algo)
 		if err != nil {
 			return nil, fmt.Errorf("sshd: host key: %w", err)
 		}
-		signers = append(signers, signer)
+		signers[algo] = signer
 	}
 
 	password := loadPassword(store)
 	authorizedKeys := loadAuthorizedKeys(store)
 
-	scfg := &gossh.ServerConfig{
-		KeyExchanges:            cfg.kexList(),
-		Ciphers:                 cfg.Ciphers,
-		MACs:                    cfg.MACs,
+	base := gossh.ServerConfig{
 		PublicKeyAuthAlgorithms: cfg.PublicKeyAlgorithms,
 		// Password authentication.
 		PasswordCallback: func(_ gossh.ConnMetadata, pass []byte) (*gossh.Permissions, error) {
@@ -129,7 +144,7 @@ func NewWithConfig(store KeyStore, shellFn ShellFunc, cfg Config) (*Server, erro
 
 	// Public-key authentication (optional; only if any keys are stored).
 	if len(authorizedKeys) > 0 {
-		scfg.PublicKeyCallback = func(_ gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
+		base.PublicKeyCallback = func(_ gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
 			if bits := rsaBits(key); bits != 0 && bits < RSAMinBits {
 				return nil, fmt.Errorf("sshd: RSA key shorter than %d bits", RSAMinBits)
 			}
@@ -143,12 +158,37 @@ func NewWithConfig(store KeyStore, shellFn ShellFunc, cfg Config) (*Server, erro
 		}
 	}
 
-	for _, signer := range signers {
-		scfg.AddHostKey(signer)
+	s := &Server{
+		dial:    cryptopolicy.NewDial(cfg.KeyExchanges.Len(), cfg.Ciphers.Len(), cfg.MACs.Len(), cfg.HostKeys.Len()),
+		shellFn: shellFn,
 	}
-
-	return &Server{cfg: scfg, shellFn: shellFn}, nil
+	for l := range cryptopolicy.Level(s.dial.Levels()) {
+		lc := base
+		lc.KeyExchanges = cfg.KeyExchanges.Enabled(l)
+		lc.Ciphers = cfg.Ciphers.Enabled(l)
+		lc.MACs = cfg.MACs.Enabled(l)
+		for _, algo := range cfg.HostKeys.Enabled(l) {
+			lc.AddHostKey(signers[algo])
+		}
+		s.cfgs = append(s.cfgs, &lc)
+	}
+	return s, nil
 }
+
+// Levels returns the number of policy levels the build allows, 0 to
+// Levels()-1.
+func (s *Server) Levels() int { return s.dial.Levels() }
+
+// Level returns the current policy level.
+func (s *Server) Level() cryptopolicy.Level { return s.dial.Level() }
+
+// SetLevel makes l the policy of the connections that start afterwards; a
+// connection in progress is not affected. A level the build does not allow is
+// refused with [cryptopolicy.ErrOutsideAllowed].
+func (s *Server) SetLevel(l cryptopolicy.Level) error { return s.dial.Set(l) }
+
+// config returns the configuration of the current level.
+func (s *Server) config() *gossh.ServerConfig { return s.cfgs[s.dial.Level()] }
 
 // rsaBits returns the modulus size of an RSA key, and 0 for any other key.
 func rsaBits(key gossh.PublicKey) int {
@@ -183,7 +223,7 @@ func (s *Server) ListenAndServe(port uint16) {
 // handleConn runs the SSH protocol handshake and session loop for one TCP
 // connection.
 func (s *Server) handleConn(c net.Conn) {
-	sshConn, chans, reqs, err := gossh.NewServerConn(c, s.cfg)
+	sshConn, chans, reqs, err := gossh.NewServerConn(c, s.config())
 	if err != nil {
 		println("[ssh] handshake error:", err.Error())
 		return

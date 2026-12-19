@@ -20,9 +20,10 @@ func BenchmarkHandshake(b *testing.B) {
 	for _, kex := range kexes {
 		for _, hostKey := range hostKeys {
 			b.Run(kex+"/"+hostKey, func(b *testing.B) {
-				cfg := DefaultConfig()
-				cfg.AllowClassical = true
-				srv := newServer(b, memStore{}, cfg)
+				srv := newServer(b, memStore{}, DefaultConfig())
+				if err := srv.SetLevel(1); err != nil {
+					b.Fatal(err)
+				}
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
