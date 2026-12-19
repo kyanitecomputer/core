@@ -226,3 +226,42 @@ func TestTicksAndStall(t *testing.T) {
 		<-done
 	})
 }
+
+func TestDefaultIntensity(t *testing.T) {
+	tests := []struct {
+		name      string
+		runFor    time.Duration
+		wantError bool
+	}{
+		{name: "crash loop fails the operator", wantError: true},
+		{name: "failing every 20 s is tolerated", runFor: 20 * time.Second},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := quietConfig()
+				cfg.Services = []Service{PermanentFunc("flaky", func(ctx context.Context) error {
+					select {
+					case <-time.After(tt.runFor):
+						return errors.New("boom")
+					case <-ctx.Done():
+						return nil
+					}
+				})}
+				op, err := New(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				done := make(chan error, 1)
+				go func() { done <- op.Run(ctx) }()
+				synctest.Sleep(10 * time.Minute)
+				cancel()
+				_, ok := errors.AsType[*supervise.IntensityError](<-done)
+				if ok != tt.wantError {
+					t.Errorf("IntensityError = %v, want %v", ok, tt.wantError)
+				}
+			})
+		})
+	}
+}

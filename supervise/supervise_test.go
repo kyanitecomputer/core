@@ -223,6 +223,56 @@ func TestIntensity(t *testing.T) {
 	}
 }
 
+// TestIntensityScope checks what a restart is charged to: each child under
+// OneForOne, the whole supervisor under the group strategies.
+func TestIntensityScope(t *testing.T) {
+	tests := []struct {
+		name      string
+		strategy  Strategy
+		wantError bool
+	}{
+		{name: "one for one counts per child", strategy: OneForOne},
+		{name: "one for all counts per supervisor", strategy: OneForAll, wantError: true},
+		{name: "rest for one counts per supervisor", strategy: RestForOne, wantError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := newTestSupervisor(t, func(c *Config) {
+					c.Strategy = tt.strategy
+					c.Intensity = Intensity{MaxRestarts: 2, Window: time.Hour}
+				})
+				// a, b, a fail in turn: two restarts for a, one for b, three
+				// for the supervisor.
+				failA, failB := make(chan struct{}, 1), make(chan struct{}, 1)
+				failable := func(fail chan struct{}) func(context.Context) error {
+					return func(ctx context.Context) error {
+						select {
+						case <-fail:
+							return errBoom
+						case <-ctx.Done():
+							return nil
+						}
+					}
+				}
+				mustAdd(t, s, Spec{Name: "a", Start: failable(failA)}, Spec{Name: "b", Start: failable(failB)})
+				ctx, cancel := context.WithCancel(context.Background())
+				errc := runAsync(ctx, s)
+				for _, fail := range []chan struct{}{failA, failB, failA} {
+					synctest.Sleep(settle)
+					fail <- struct{}{}
+				}
+				synctest.Sleep(settle)
+				cancel()
+				_, ok := errors.AsType[*IntensityError](<-errc)
+				if ok != tt.wantError {
+					t.Errorf("IntensityError = %v, want %v", ok, tt.wantError)
+				}
+			})
+		})
+	}
+}
+
 func TestAbandonmentAtShutdown(t *testing.T) {
 	for _, policy := range []AbandonPolicy{Hold, Replace} {
 		t.Run(policy.String(), func(t *testing.T) {
@@ -282,8 +332,11 @@ func TestStop(t *testing.T) {
 		if got := victimRuns.Load(); got != 1 {
 			t.Errorf("victim ran %d times after Stop, want 1", got)
 		}
-		if err := s.Stop(ctx, "nonexistent"); err == nil {
-			t.Error("Stop of an unknown child succeeded")
+		if err := s.Stop(ctx, "nonexistent"); !errors.Is(err, ErrUnknownChild) {
+			t.Errorf("Stop of an unknown child = %v, want ErrUnknownChild", err)
+		}
+		if err := s.Stop(ctx, "victim"); err != nil {
+			t.Errorf("Stop of a stopped child = %v, want nil", err)
 		}
 		cancelled, stop := context.WithCancel(ctx)
 		stop()

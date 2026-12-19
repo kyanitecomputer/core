@@ -116,11 +116,23 @@ type Config struct {
 	Services []Service
 }
 
-// DefaultConfig returns a baseline configuration by value.
+// Default restart intensity: with the default backoff a hard crash loop uses
+// up the budget within about 12 s, while a service that fails a few times an
+// hour never does.
+const (
+	DefaultMaxRestarts = 5
+	DefaultWindow      = time.Minute
+)
+
+// DefaultConfig returns a baseline configuration by value. A service that
+// restarts more than [DefaultMaxRestarts] times within [DefaultWindow] fails
+// the operator, so that the platform can reset instead of limping on.
 func DefaultConfig() Config {
+	sc := supervise.DefaultConfig()
+	sc.Intensity = supervise.Intensity{MaxRestarts: DefaultMaxRestarts, Window: DefaultWindow}
 	return Config{
 		Name:      DefaultName,
-		Supervise: supervise.DefaultConfig(),
+		Supervise: sc,
 	}
 }
 

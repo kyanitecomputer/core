@@ -36,6 +36,7 @@ type loop struct {
 	active   int // children the loop still waits for
 	shutting bool
 	failure  error
+	restarts *ring.Ring[time.Time] // group-wide restart times, for OneForAll and RestForOne
 }
 
 // command is a request delivered to the loop by Add, Stop or Snapshot.
@@ -68,6 +69,9 @@ func newLoop(parent context.Context, s *Supervisor) *loop {
 		rng:      newRand(s.cfg.Seed),
 	}
 	l.timer.Stop()
+	if s.cfg.Intensity.enabled() && s.cfg.Strategy != OneForOne {
+		l.restarts = ring.New[time.Time](s.cfg.Intensity.MaxRestarts)
+	}
 	// Children see the parent's values but not its cancellation: the loop
 	// cancels them itself, so that the cause is ErrShutdown and not the
 	// parent's.
@@ -123,7 +127,7 @@ func (l *loop) tick() {
 func (l *loop) createChild(spec Spec) *child {
 	l.nextID++
 	c := &child{id: l.nextID, spec: spec}
-	if l.cfg.Intensity.enabled() {
+	if l.cfg.Intensity.enabled() && l.restarts == nil {
 		c.restarts = ring.New[time.Time](l.cfg.Intensity.MaxRestarts)
 	}
 	l.children[c.id] = c
@@ -251,19 +255,24 @@ func shouldRestart(r Restart, err error) bool {
 	}
 }
 
-// intensityExceeded records a restart of c and reports whether it is one too
-// many within the intensity window.
+// intensityExceeded records a restart triggered by c and reports whether it is
+// one too many within the intensity window. OneForOne counts per child; the
+// group strategies count per supervisor, because their children fail as one.
 func (l *loop) intensityExceeded(c *child) bool {
-	if c.restarts == nil {
+	r := c.restarts
+	if l.restarts != nil {
+		r = l.restarts
+	}
+	if r == nil {
 		return false
 	}
 	now := time.Now()
-	if c.restarts.Full() {
-		if oldest, ok := c.restarts.Oldest(); ok && now.Sub(oldest) < l.cfg.Intensity.Window {
+	if r.Full() {
+		if oldest, ok := r.Oldest(); ok && now.Sub(oldest) < l.cfg.Intensity.Window {
 			return true
 		}
 	}
-	c.restarts.Push(now)
+	r.Push(now)
 	return false
 }
 
@@ -377,7 +386,7 @@ func (l *loop) handleCommand(c command) {
 	case stopCommand:
 		ch := l.findActive(cmd.name)
 		if ch == nil {
-			cmd.reply <- fmt.Errorf("supervise: no active child named %q", cmd.name)
+			cmd.reply <- l.stopMissing(cmd.name)
 			return
 		}
 		l.stopChild(ch)
@@ -388,6 +397,15 @@ func (l *loop) handleCommand(c command) {
 		cmd.reply <- struct{}{}
 		cmd.stall()
 	}
+}
+
+// stopMissing is the reply to a Stop that found no active child: stopping a
+// child that already finished is a no-op, a name never added is an error.
+func (l *loop) stopMissing(name string) error {
+	if l.hasChild(name) {
+		return nil
+	}
+	return fmt.Errorf("%w: %q", ErrUnknownChild, name)
 }
 
 // hasChild reports whether a child, active or finished, has the given name.

@@ -118,11 +118,11 @@ func (b Backoff) next(prev time.Duration, r *rand.Rand) time.Duration {
 	return b.Base + r.N(hi-b.Base)
 }
 
-// Intensity bounds how often a child may restart before the supervisor gives
-// up and fails (escalating in a tree). A zero MaxRestarts disables the limit —
-// the child restarts indefinitely, paced only by Backoff. This is the default
-// for the device runtimes, whose permanent services must survive transient
-// faults forever.
+// Intensity bounds how often children may restart before the supervisor gives
+// up and fails (escalating in a tree). A zero MaxRestarts disables the limit:
+// children restart indefinitely, paced only by Backoff. Only exits the restart
+// policy acts on count; stops, abandonment and the siblings of a group
+// restart do not.
 type Intensity struct {
 	// MaxRestarts is the number of restarts tolerated within Window. Zero
 	// disables the limit.
