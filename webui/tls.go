@@ -165,7 +165,8 @@ func ListenAndServeTLS(ctx context.Context, port uint16, h http.Handler, certs .
 }
 
 // ListenAndServeTLSConfig is [ListenAndServeTLS] with a caller-built
-// configuration, for example [pqtls.Config.Server] with AllowClassical set.
+// configuration, for example [pqtls.Server.Config] of a server whose level the
+// caller changes at runtime.
 func ListenAndServeTLSConfig(ctx context.Context, port uint16, h http.Handler, cfg *tls.Config) error {
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {

@@ -8,11 +8,13 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"src.kyanite.computer/core/cryptopolicy"
 	"src.kyanite.computer/core/pqtls"
 )
 
@@ -92,11 +94,20 @@ func handshake(t *testing.T, serverCfg, clientCfg *tls.Config) result {
 
 func serverConfig(t *testing.T, cfg pqtls.Config, certs ...tls.Certificate) *tls.Config {
 	t.Helper()
-	sc, err := cfg.Server(certs...)
+	return newServer(t, cfg, 0, certs...).Config()
+}
+
+// newServer returns a server of cfg set to the given level.
+func newServer(t *testing.T, cfg pqtls.Config, level cryptopolicy.Level, certs ...tls.Certificate) *pqtls.Server {
+	t.Helper()
+	srv, err := pqtls.New(cfg, certs...)
 	if err != nil {
-		t.Fatalf("Server: %v", err)
+		t.Fatalf("New: %v", err)
 	}
-	return sc
+	if err := srv.SetLevel(level); err != nil {
+		t.Fatalf("SetLevel(%d): %v", level, err)
+	}
+	return srv
 }
 
 func clientConfig(curves ...tls.CurveID) *tls.Config {
@@ -109,13 +120,11 @@ func clientConfig(curves ...tls.CurveID) *tls.Config {
 
 func TestHandshakeGroups(t *testing.T) {
 	m := testMaterial()
-	strict := pqtls.DefaultConfig()
-	lenient := pqtls.DefaultConfig()
-	lenient.AllowClassical = true
+	const strict, lenient cryptopolicy.Level = 0, 1
 
 	tests := []struct {
 		name    string
-		server  pqtls.Config
+		server  cryptopolicy.Level
 		client  []tls.CurveID
 		want    tls.CurveID
 		refused string
@@ -133,18 +142,19 @@ func TestHandshakeGroups(t *testing.T) {
 			name: "strict/hybrid group outside the set", server: strict,
 			client: []tls.CurveID{tls.SecP256r1MLKEM768}, refused: "no key exchanges supported",
 		},
-		{name: "classical allowed/X25519 only", server: lenient, client: []tls.CurveID{tls.X25519}, want: tls.X25519},
-		{name: "classical allowed/P-384 only", server: lenient, client: []tls.CurveID{tls.CurveP384}, want: tls.CurveP384},
+		{name: "downgraded/X25519 only", server: lenient, client: []tls.CurveID{tls.X25519}, want: tls.X25519},
+		{name: "downgraded/P-384 only", server: lenient, client: []tls.CurveID{tls.CurveP384}, want: tls.CurveP384},
 		{
-			name: "classical allowed/P-256 only", server: lenient,
+			name: "downgraded/P-256 only", server: lenient,
 			client: []tls.CurveID{tls.CurveP256}, refused: "no key exchanges supported",
 		},
-		{name: "classical allowed/PQ client still gets hybrid", server: lenient, want: tls.X25519MLKEM768},
+		{name: "downgraded/PQ client still gets hybrid", server: lenient, want: tls.X25519MLKEM768},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			r := handshake(t, serverConfig(t, tc.server, m.p384), clientConfig(tc.client...))
+			srv := newServer(t, pqtls.DefaultConfig(), tc.server, m.p384)
+			r := handshake(t, srv.Config(), clientConfig(tc.client...))
 			if tc.refused != "" {
 				if r.clientErr == nil || r.serverErr == nil {
 					t.Fatalf("handshake succeeded (client %v, server %v), want it refused", r.clientErr, r.serverErr)
@@ -310,10 +320,31 @@ func TestConfigValidation(t *testing.T) {
 		edit  func(*pqtls.Config)
 		certs []tls.Certificate
 	}{
-		{"classical group in Groups", func(c *pqtls.Config) { c.Groups = []tls.CurveID{tls.X25519} }, []tls.Certificate{m.p384}},
-		{"hybrid group in ClassicalGroups", func(c *pqtls.Config) { c.ClassicalGroups = []tls.CurveID{tls.X25519MLKEM768} }, []tls.Certificate{m.p384}},
-		{"unknown classical group", func(c *pqtls.Config) { c.ClassicalGroups = []tls.CurveID{tls.CurveID(1)} }, []tls.Certificate{m.p384}},
+		{"classical group in the first tier", func(c *pqtls.Config) {
+			c.Groups = cryptopolicy.Tiers[tls.CurveID]{{tls.X25519}}
+		}, []tls.Certificate{m.p384}},
+		{"mixed first tier", func(c *pqtls.Config) {
+			c.Groups = cryptopolicy.Tiers[tls.CurveID]{{tls.X25519MLKEM768, tls.X25519}}
+		}, []tls.Certificate{m.p384}},
+		{"unknown group", func(c *pqtls.Config) {
+			c.Groups = cryptopolicy.Tiers[tls.CurveID]{{tls.X25519MLKEM768}, {tls.CurveID(1)}}
+		}, []tls.Certificate{m.p384}},
+		{"group in two tiers", func(c *pqtls.Config) {
+			c.Groups = cryptopolicy.Tiers[tls.CurveID]{{tls.X25519MLKEM768}, {tls.X25519, tls.X25519MLKEM768}}
+		}, []tls.Certificate{m.p384}},
+		{"empty tier", func(c *pqtls.Config) {
+			c.Groups = cryptopolicy.Tiers[tls.CurveID]{{tls.X25519MLKEM768}, {}}
+		}, []tls.Certificate{m.p384}},
+		{"unknown key type", func(c *pqtls.Config) {
+			c.Keys = cryptopolicy.Tiers[pqtls.KeyType]{{pqtls.KeyType(99)}}
+		}, []tls.Certificate{m.p384}},
 		{"no certificate", func(*pqtls.Config) {}, nil},
+		{"no certificate of an allowed key type", func(c *pqtls.Config) {
+			c.Keys = cryptopolicy.Tiers[pqtls.KeyType]{{pqtls.MLDSA87}}
+		}, []tls.Certificate{m.p384, m.mldsa}},
+		{"only a certificate of a weaker tier", func(c *pqtls.Config) {
+			c.Keys = cryptopolicy.Tiers[pqtls.KeyType]{{pqtls.MLDSA65}, {pqtls.ECDSAP384}}
+		}, []tls.Certificate{m.p384}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -331,11 +362,177 @@ func TestNormalizeIsIdempotent(t *testing.T) {
 	a.Normalize()
 	b := a
 	b.Normalize()
-	if len(a.Groups) != len(b.Groups) || len(a.ClassicalGroups) != len(b.ClassicalGroups) {
+	if !reflect.DeepEqual(a, b) {
 		t.Fatalf("Normalize changed a normalized config: %+v vs %+v", a, b)
 	}
-	if got := pqtls.DefaultConfig(); len(got.Groups) == 0 || got.AllowClassical || got.DisableSessionTickets {
-		t.Fatalf("DefaultConfig = %+v, want strict with tickets on", got)
+	if got := pqtls.DefaultConfig(); len(got.Groups) != 2 || len(got.Keys) != 1 || got.DisableSessionTickets {
+		t.Fatalf("DefaultConfig = %+v, want two group tiers, one key tier, tickets on", got)
+	}
+}
+
+func TestSetLevel(t *testing.T) {
+	m := testMaterial()
+	strictOnly := pqtls.DefaultConfig()
+	strictOnly.Groups = cryptopolicy.Tiers[tls.CurveID]{{tls.X25519MLKEM768}}
+	tests := []struct {
+		name   string
+		cfg    pqtls.Config
+		levels int
+		set    cryptopolicy.Level
+		ok     bool
+	}{
+		{"default, same level", pqtls.DefaultConfig(), 2, 0, true},
+		{"default, downgrade", pqtls.DefaultConfig(), 2, 1, true},
+		{"default, past the allowed set", pqtls.DefaultConfig(), 2, 2, false},
+		{"default, negative", pqtls.DefaultConfig(), 2, -1, false},
+		{"strict build, no downgrade", strictOnly, 1, 1, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newServer(t, tc.cfg, 0, m.p384)
+			if srv.Levels() != tc.levels {
+				t.Fatalf("Levels() = %d, want %d", srv.Levels(), tc.levels)
+			}
+			err := srv.SetLevel(tc.set)
+			if tc.ok != (err == nil) {
+				t.Fatalf("SetLevel(%d) = %v, want ok=%v", tc.set, err, tc.ok)
+			}
+			if !tc.ok && !errors.Is(err, cryptopolicy.ErrOutsideAllowed) {
+				t.Fatalf("SetLevel error = %v, want ErrOutsideAllowed", err)
+			}
+			want := cryptopolicy.Level(0)
+			if tc.ok {
+				want = tc.set
+			}
+			if srv.Level() != want {
+				t.Fatalf("Level() = %d, want %d", srv.Level(), want)
+			}
+		})
+	}
+}
+
+// TestLevelAppliesToNewHandshakes moves one server down and up again with a
+// client that has no post-quantum group.
+func TestLevelAppliesToNewHandshakes(t *testing.T) {
+	srv := newServer(t, pqtls.DefaultConfig(), 0, testMaterial().p384)
+	for _, step := range []struct {
+		level cryptopolicy.Level
+		ok    bool
+	}{{0, false}, {1, true}, {0, false}, {1, true}} {
+		if err := srv.SetLevel(step.level); err != nil {
+			t.Fatal(err)
+		}
+		r := handshake(t, srv.Config(), clientConfig(tls.X25519))
+		if (r.clientErr == nil && r.serverErr == nil) != step.ok {
+			t.Fatalf("level %d: client %v, server %v, want ok=%v", step.level, r.clientErr, r.serverErr, step.ok)
+		}
+	}
+}
+
+// TestDowngradedConfigKeepsProtocols checks that the downgraded configuration
+// carries the ALPN list net/http adds to the base one after New.
+func TestDowngradedConfigKeepsProtocols(t *testing.T) {
+	srv := newServer(t, pqtls.DefaultConfig(), 1, testMaterial().p384)
+	srv.Config().NextProtos = []string{"h2"}
+	client := clientConfig(tls.X25519)
+	client.NextProtos = []string{"h2"}
+	r := handshake(t, srv.Config(), client)
+	if r.clientErr != nil || r.serverErr != nil {
+		t.Fatalf("handshake failed: client %v, server %v", r.clientErr, r.serverErr)
+	}
+	if got := r.client.NegotiatedProtocol; got != "h2" {
+		t.Fatalf("protocol = %q, want h2", got)
+	}
+}
+
+func TestLevelConcurrent(t *testing.T) {
+	m := testMaterial()
+	srv := newServer(t, pqtls.DefaultConfig(), 0, m.mldsa, m.p384)
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Go(func() {
+			for j := range 4 {
+				_ = srv.SetLevel(cryptopolicy.Level((i + j) % 2))
+				r := handshake(t, srv.Config(), clientConfig(tls.X25519MLKEM768))
+				if r.clientErr != nil || r.serverErr != nil {
+					t.Errorf("handshake failed: client %v, server %v", r.clientErr, r.serverErr)
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// TestKeyPolicy narrows the certificates by key type and level, with a client
+// that verifies ML-DSA and one that does not.
+func TestKeyPolicy(t *testing.T) {
+	m := testMaterial()
+	cfg := pqtls.DefaultConfig()
+	cfg.Keys = cryptopolicy.Tiers[pqtls.KeyType]{{pqtls.MLDSA65}, {pqtls.ECDSAP384}}
+	withMLDSA := []tls.SignatureScheme{tls.MLDSA65, tls.ECDSAWithP384AndSHA384}
+	without := []tls.SignatureScheme{tls.ECDSAWithP384AndSHA384}
+	tests := []struct {
+		name    string
+		level   cryptopolicy.Level
+		schemes []tls.SignatureScheme
+		want    *tls.Certificate
+	}{
+		{"level 0, ML-DSA client", 0, withMLDSA, &m.mldsa},
+		{"level 0, client without ML-DSA", 0, without, nil},
+		{"level 1, ML-DSA client", 1, withMLDSA, &m.mldsa},
+		{"level 1, client without ML-DSA", 1, without, &m.p384},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := newServer(t, cfg, tc.level, m.p384, m.mldsa).Config()
+			hello := &tls.ClientHelloInfo{SignatureSchemes: tc.schemes, SupportedVersions: []uint16{tls.VersionTLS13}}
+			get := sc.GetCertificate
+			if next, err := sc.GetConfigForClient(hello); err != nil {
+				t.Fatal(err)
+			} else if next != nil {
+				get = next.GetCertificate
+			}
+			got, err := get(hello)
+			if tc.want == nil {
+				if err == nil {
+					t.Fatal("GetCertificate succeeded, want a refusal")
+				}
+				return
+			}
+			if err != nil || string(got.Certificate[0]) != string(tc.want.Certificate[0]) {
+				t.Fatalf("GetCertificate = %v, %v; want the other certificate", got != nil, err)
+			}
+		})
+	}
+}
+
+func TestKeyOf(t *testing.T) {
+	m := testMaterial()
+	tests := []struct {
+		name string
+		cert tls.Certificate
+		want pqtls.KeyType
+		ok   bool
+	}{
+		{"P-384", m.p384, pqtls.ECDSAP384, true},
+		{"ML-DSA-65", m.mldsa, pqtls.MLDSA65, true},
+		{"no key", tls.Certificate{}, 0, false},
+	}
+	for _, key := range []pqtls.KeyType{pqtls.MLDSA44, pqtls.MLDSA87} {
+		tests = append(tests, struct {
+			name string
+			cert tls.Certificate
+			want pqtls.KeyType
+			ok   bool
+		}{key.String(), generate(x509.NewCertPool(), key), key, true})
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := pqtls.KeyOf(tc.cert)
+			if got != tc.want || ok != tc.ok {
+				t.Fatalf("KeyOf = %v, %v; want %v, %v", got, ok, tc.want, tc.ok)
+			}
+		})
 	}
 }
 
