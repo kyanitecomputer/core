@@ -58,13 +58,20 @@ const (
 
 // newHTTPServer returns a server for h with the shared timeouts.
 func newHTTPServer(h http.Handler) *http.Server {
-	return &http.Server{
+	srv := &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       serverReadTimeout,
 		WriteTimeout:      serverWriteTimeout,
 		IdleTimeout:       serverIdleTimeout,
 	}
+	if !http2Compiled {
+		// Until golang/go#84268: the server offers h2 in ALPN even when
+		// the build left HTTP/2 out, and h2 clients then hang.
+		srv.Protocols = new(http.Protocols)
+		srv.Protocols.SetHTTP1(true)
+	}
+	return srv
 }
 
 // prefixMux mounts connecthttp routes under prefix, stripping it again before
