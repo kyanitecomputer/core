@@ -204,3 +204,42 @@ func TestStats(t *testing.T) {
 		t.Errorf("Stats() after 100 writes = %+v, was %+v", after, before)
 	}
 }
+
+func TestNamespaces(t *testing.T) {
+	st, err := OpenRAMPage(2*1024*1024, MaxRAMPageSize)
+	if err != nil {
+		t.Fatalf("OpenRAMPage: %v", err)
+	}
+	other, err := st.Namespace("identity")
+	if err != nil {
+		t.Fatalf("Namespace: %v", err)
+	}
+	if err := st.Set("k", []byte("config")); err != nil {
+		t.Fatal(err)
+	}
+	if err := other.Set("k", bytes.Repeat([]byte("x"), 3000)); err != nil {
+		t.Fatalf("a 3000-byte value on a 4096-byte page: %v", err)
+	}
+	if v, _ := st.Get("k"); string(v) != "config" {
+		t.Errorf("config k = %q, want it untouched by the other namespace", v)
+	}
+	again, err := st.Namespace("identity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v, err := again.Get("k"); err != nil || len(v) != 3000 {
+		t.Errorf("second handle: len %d, err %v", len(v), err)
+	}
+	if keys, _ := other.Keys(); len(keys) != 1 {
+		t.Errorf("identity keys = %v, want one", keys)
+	}
+	if err := other.Delete("k"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := again.Get("k"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get after Delete = %v, want ErrNotFound", err)
+	}
+	if v, err := st.Get("k"); err != nil || string(v) != "config" {
+		t.Errorf("config k after the other namespace deleted its own = %q, %v", v, err)
+	}
+}
