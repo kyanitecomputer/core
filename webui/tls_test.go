@@ -207,12 +207,33 @@ func TestServeTLS(t *testing.T) {
 	if got := resp.Header.Get("X-Group"); got != tls.X25519MLKEM768.String() {
 		t.Fatalf("group = %q, want X25519MLKEM768", got)
 	}
-	if got := resp.Header.Get("X-Proto"); got != "HTTP/2.0" {
-		t.Fatalf("proto = %q, want HTTP/2.0", got)
+	wantProto := "HTTP/2.0"
+	if !http2Compiled {
+		wantProto = "HTTP/1.1"
+	}
+	if got := resp.Header.Get("X-Proto"); got != wantProto {
+		t.Fatalf("proto = %q, want %s", got, wantProto)
 	}
 	if got := resp.TLS.PeerCertificates[0].PublicKeyAlgorithm; got != x509.MLDSA {
 		t.Fatalf("certificate key = %v, want ML-DSA", got)
 	}
+
+	conn, err := tls.Dial("tcp", ln.Addr().String(), &tls.Config{
+		RootCAs:    pool,
+		ServerName: "bmc.test",
+		NextProtos: []string{"h2", "http/1.1"},
+	})
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	wantALPN := "h2"
+	if !http2Compiled {
+		wantALPN = "http/1.1"
+	}
+	if got := conn.ConnectionState().NegotiatedProtocol; got != wantALPN {
+		t.Errorf("ALPN = %q, want %q", got, wantALPN)
+	}
+	conn.Close()
 
 	strict := &http.Client{Transport: &http.Transport{
 		DialContext: client.Transport.(*http.Transport).DialContext,
