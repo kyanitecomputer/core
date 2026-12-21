@@ -40,6 +40,9 @@ const (
 	ramEraseValue     = 0xFF
 )
 
+// MaxRAMPageSize is the largest page size of OpenRAMPage, the erase block.
+const MaxRAMPageSize = ramEraseBlockSize
+
 // Store is a flat KV store bound to the Scree "config" namespace.
 type Store struct {
 	s  *scree.Store
@@ -68,10 +71,18 @@ func Open(dev blkdev.BlockDevice) (*Store, error) {
 // config store on it. Intended for bring-up and host tests; contents do not
 // persist across reboots.
 func OpenRAM(size int64) (*Store, error) {
+	return OpenRAMPage(size, ramPageSize)
+}
+
+// OpenRAMPage is OpenRAM with a device of the given page size, which bounds
+// a record: the flash of a device that keeps larger values, such as the
+// accounts of core/identity, has pages of 4096 bytes. The page size must be a
+// power of two up to MaxRAMPageSize.
+func OpenRAMPage(size int64, pageSize int) (*Store, error) {
 	flash, err := ramnor.New(driver.Geometry{
 		TotalSize:      size,
 		EraseBlockSize: ramEraseBlockSize,
-		PageSize:       ramPageSize,
+		PageSize:       pageSize,
 		EraseValue:     ramEraseValue,
 	})
 	if err != nil {
@@ -86,6 +97,17 @@ func OpenRAM(size int64) (*Store, error) {
 		return nil, err
 	}
 	return Open(dev)
+}
+
+// Namespace returns a store bound to another namespace of the same Scree
+// volume, created when it is not there yet. The stores of different
+// namespaces keep their keys apart and share the volume.
+func (st *Store) Namespace(name string) (*Store, error) {
+	ns, err := st.s.CreateNamespace(name)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{s: st.s, ns: ns}, nil
 }
 
 // Get returns the value for key, or ErrNotFound if the key does not exist.
