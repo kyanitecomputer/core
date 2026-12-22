@@ -6,6 +6,7 @@ package supervise
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"testing/synctest"
 )
@@ -102,6 +103,27 @@ func TestSnapshotRunningAndFinal(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSnapshotOfTheFinalTreeConcurrently(t *testing.T) {
+	sub := newNamedSupervisor(t, "net")
+	mustAdd(t, sub, Spec{Name: "dhcp", Restart: Temporary, Start: func(context.Context) error { return nil }})
+	s := newNamedSupervisor(t, "root")
+	if err := s.AddSupervisor(sub, Temporary); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			if got := s.Snapshot().Children[0].Sub; got == nil || got.Name != "net" {
+				t.Errorf("subtree = %+v, want net", got)
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestStateString(t *testing.T) {
