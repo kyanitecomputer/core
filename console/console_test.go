@@ -104,6 +104,27 @@ func TestBackspaceEditing(t *testing.T) {
 	}
 }
 
+func TestEscapeSequencesEnd(t *testing.T) {
+	tests := []struct{ name, seq string }{
+		{"cursor key", "\x1b[C"},
+		{"function key", "\x1b[24~"},
+		{"lower case final", "\x1b[c"},
+		{"status report", "\x1b[0n"},
+		{"private mode", "\x1b[?25h"},
+		{"long parameters", "\x1b[" + strings.Repeat("1;", 1000) + "m"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			cmd := Command{Name: "run", Run: func(args []string) (string, error) { got = args; return "", nil }}
+			runInput(Config{Commands: []Command{cmd}}, tt.seq+"run it\n")
+			if len(got) != 1 || got[0] != "it" {
+				t.Errorf("command after the sequence got %q, want it", got)
+			}
+		})
+	}
+}
+
 func TestReservedNamesNotOverridable(t *testing.T) {
 	// A command trying to shadow "help" must be ignored; built-in help wins.
 	cfg := Config{Commands: []Command{{
