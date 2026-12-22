@@ -310,6 +310,11 @@ func (i *Instance[S, T, E]) Stats() Counters {
 // [ActionError] wrapping an action failure, or [QueueOverflowError] if a
 // reentrant fire overflows the queue. A nil return means the trigger (and any
 // it queued) were handled.
+//
+// An action that fails or panics ends the transition where it is: the exit and
+// entry actions that already ran are not undone, and the state may be a
+// composite one with the timeout of the old state still armed. Triggers queued
+// before a panic stay queued and run after the next one fired.
 func (i *Instance[S, T, E]) Fire(ctx context.Context, t T, ev E) error {
 	if i.firing {
 		if i.qlen >= len(i.queue) {
@@ -322,6 +327,7 @@ func (i *Instance[S, T, E]) Fire(ctx context.Context, t T, ev E) error {
 	}
 
 	i.firing = true
+	defer func() { i.firing = false }() // also when an action panics
 	prev := i.state
 	err := i.fireOne(ctx, t, ev, false)
 	if i.state != prev {
@@ -330,7 +336,6 @@ func (i *Instance[S, T, E]) Fire(ctx context.Context, t T, ev E) error {
 	if e := i.drain(ctx); e != nil && err == nil {
 		err = e
 	}
-	i.firing = false
 	return err
 }
 
@@ -562,6 +567,7 @@ func (i *Instance[S, T, E]) Tick(ctx context.Context, now time.Time) error {
 	i.c.timeouts.Add(1)
 
 	i.firing = true
+	defer func() { i.firing = false }() // also when an action panics
 	var zero E
 	prev := i.state
 	err := i.fireOne(ctx, t, zero, true)
@@ -571,7 +577,6 @@ func (i *Instance[S, T, E]) Tick(ctx context.Context, now time.Time) error {
 	if e := i.drain(ctx); e != nil && err == nil {
 		err = e
 	}
-	i.firing = false
 	return err
 }
 

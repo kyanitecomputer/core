@@ -7,6 +7,7 @@ import (
 	"errors"
 	"slices"
 	"testing"
+	"time"
 )
 
 // A small door machine used across tests.
@@ -234,6 +235,43 @@ func TestActionError(t *testing.T) {
 	}
 	if !errors.Is(ae, boom) {
 		t.Fatalf("ActionError does not wrap boom: %v", err)
+	}
+}
+
+func TestInstanceSurvivesAPanickingAction(t *testing.T) {
+	calls := map[string]func(*Instance[state, trigger, ev]) error{
+		"Fire": func(i *Instance[state, trigger, ev]) error { return i.Fire(t.Context(), openT, ev{}) },
+		"Tick": func(i *Instance[state, trigger, ev]) error { return i.Tick(t.Context(), i.deadline) },
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			bad := true
+			b := New[state, trigger, ev](closed)
+			b.State(closed).Permit(openT, open).Timeout(time.Minute, openT)
+			b.State(open).OnEntry(func(context.Context, Transition[state, trigger], ev) error {
+				if bad {
+					panic("bad action")
+				}
+				return nil
+			})
+			cfg, err := b.Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := cfg.Instance()
+			func() {
+				defer func() {
+					if recover() == nil {
+						t.Fatal("the action did not panic")
+					}
+				}()
+				_ = call(i)
+			}()
+			bad = false
+			if err := i.Fire(t.Context(), openT, ev{}); err != nil || i.State() != open {
+				t.Errorf("Fire after the panic = %v in state %d, want state %d", err, i.State(), open)
+			}
+		})
 	}
 }
 
