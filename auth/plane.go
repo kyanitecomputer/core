@@ -37,10 +37,7 @@ type PlaneConfig struct {
 //
 // The intended lifecycle is single-threaded at boot: build the plane, enable
 // the callout on the server with its public keys, DialService, Attach, then
-// ConnectLocal each actor. The registry is written only during that boot
-// registration and read by the (serially dispatched) callout handler, so it
-// stays lock-free — matching the single-owner discipline. Minting fresh keys on
-// a live restart, which would write the registry concurrently, is future work
+// ConnectLocal each actor. Minting fresh keys on a live restart is future work
 // (see the auth notes).
 type Plane struct {
 	registry *LocalRegistry
@@ -114,9 +111,7 @@ func (p *Plane) DialService(srv nats.InProcessConnProvider) (*bus.Conn, error) {
 }
 
 // Attach subscribes the callout handler on conn (the plane's bypass connection).
-// The callout is active on return, so call it before LOCAL actors connect. The
-// async subscription dispatches serially, preserving the callout's single-owner
-// access to the registry.
+// The callout is active on return, so call it before LOCAL actors connect.
 func (p *Plane) Attach(conn *bus.Conn) (*nats.Subscription, error) {
 	sub, err := conn.Subscribe(CalloutSubject, func(m *nats.Msg) {
 		resp, err := p.callout.Handle(string(m.Data))
@@ -165,6 +160,7 @@ func (p *Plane) ConnectLocal(srv nats.InProcessConnProvider, name string, caps .
 		InboxPrefix: inbox,
 	})
 	if err != nil {
+		p.registry.Revoke(pub)
 		return nil, fmt.Errorf("auth: connect %q: %w", name, err)
 	}
 	return conn, nil
