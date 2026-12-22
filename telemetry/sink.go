@@ -7,9 +7,12 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"src.kyanite.computer/core/telemetry/keys"
 )
@@ -36,13 +39,22 @@ func (e *Entry) record(resource []slog.Attr) Record {
 	if n := len(resource) + len(e.Attrs); n > 0 {
 		rec.Attrs = make(map[string]any, n)
 		for _, a := range resource {
-			rec.Attrs[a.Key] = a.Value.Any()
+			rec.Attrs[a.Key] = jsonValue(a.Value)
 		}
 		for _, a := range e.Attrs {
-			rec.Attrs[a.Key] = a.Value.Any()
+			rec.Attrs[a.Key] = jsonValue(a.Value)
 		}
 	}
 	return rec
+}
+
+// jsonValue returns v for a [Record]: an error, which mostly encodes as {},
+// becomes its text.
+func jsonValue(v slog.Value) any {
+	if _, ok := v.Any().(error); ok {
+		return v.String() // not err.Error, which panics on a nil pointer
+	}
+	return v.Any()
 }
 
 // consoleSink formats records into a bounded byte queue that drain writes to
@@ -158,7 +170,9 @@ func (w consoleWriter) Write(p []byte) (int, error) {
 
 // appendLine formats e as "LVL [component] message key=value ...\r\n". The
 // format is terse and allocation-light for an 80-column console. Resource
-// attributes and tracebacks are not printed.
+// attributes and tracebacks are not printed. A message or value with control
+// characters is quoted: it may come from the network, and the terminal would
+// act on them.
 func appendLine(b []byte, e *Entry) []byte {
 	b = append(b, levelTag(e.Level)...)
 	b = append(b, ' ')
@@ -170,7 +184,7 @@ func appendLine(b []byte, e *Entry) []byte {
 			break
 		}
 	}
-	b = append(b, e.Message...)
+	b = appendText(b, e.Message)
 	for _, a := range e.Attrs {
 		if a.Key != keys.Component && a.Key != keys.ExceptionStacktrace {
 			b = appendAttr(b, a)
@@ -202,10 +216,17 @@ func appendAttr(b []byte, a slog.Attr) []byte {
 	return appendValue(b, a.Value)
 }
 
+func appendText(b []byte, s string) []byte {
+	if !utf8.ValidString(s) || strings.ContainsFunc(s, unicode.IsControl) {
+		return strconv.AppendQuote(b, s)
+	}
+	return append(b, s...)
+}
+
 func appendValue(b []byte, v slog.Value) []byte {
 	switch v.Kind() {
 	case slog.KindString:
-		b = append(b, v.String()...)
+		b = appendText(b, v.String())
 	case slog.KindInt64:
 		b = strconv.AppendInt(b, v.Int64(), 10)
 	case slog.KindUint64:
@@ -217,7 +238,7 @@ func appendValue(b []byte, v slog.Value) []byte {
 	case slog.KindDuration:
 		b = append(b, v.Duration().String()...)
 	default:
-		b = append(b, v.String()...)
+		b = appendText(b, v.String())
 	}
 	return b
 }
