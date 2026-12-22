@@ -6,9 +6,11 @@ package telemetry
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"strings"
 	"sync"
@@ -110,6 +112,9 @@ func TestConsoleFormat(t *testing.T) {
 		{name: "traceback left out", log: func(l *slog.Logger) {
 			l.Error("crashed", slog.String(keys.ExceptionStacktrace, "goroutine 1\nmain.main()"), slog.Int("boot", 4))
 		}, want: "ERR crashed boot=4\r\n"},
+		{name: "control characters quoted", log: func(l *slog.Logger) {
+			l.Warn("a\x1b[2Jb", "user", "x\r\n", "csi", "\x9b2J", "err", errors.New("\x1bc"), "name", "Jörg")
+		}, want: `WRN "a\x1b[2Jb" user="x\r\n" csi="\x9b2J" err="\x1bc" name=Jörg` + "\r\n"},
 		{name: "debug filtered", log: func(l *slog.Logger) { l.Debug("hidden") }, want: ""},
 		{name: "group flattened", log: func(l *slog.Logger) { l.WithGroup("g").Info("m", "k", 1) }, want: "INF m k=1\r\n"},
 		{name: "resource not printed", log: func(l *slog.Logger) { l.Info("m") }, want: "INF m\r\n"},
@@ -216,6 +221,18 @@ func TestRing(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRecordEncodesErrorsAsText(t *testing.T) {
+	l, _ := newTestLogger(t, func(c *Config) { c.Resource = []slog.Attr{slog.Any("boot", errors.New("cold"))} })
+	l.Slog().Info("m", "err", errors.New("disk full"), "n", 1, "nil", (*fs.PathError)(nil))
+	got, err := json.Marshal(l.Recent(1)[0].Attrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"boot":"cold","err":"disk full","n":1,"nil":"\u003cnil\u003e"}`; string(got) != want {
+		t.Errorf("attrs = %s, want %s", got, want)
 	}
 }
 
