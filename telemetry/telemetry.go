@@ -262,22 +262,16 @@ func (l *Logger) Start(ctx context.Context) error { return l.Run(ctx) }
 // and returns nil. While it runs, logging calls only enqueue and wake it, so
 // they never wait for a sink. Run once, as a supervised service.
 func (l *Logger) Run(ctx context.Context) error {
-	l.flushMu.Lock()
 	l.async.Store(true)
-	l.drain()
-	l.flushMu.Unlock()
+	l.Flush()
 
 	for {
 		select {
 		case <-l.wake:
-			l.flushMu.Lock()
-			l.drain()
-			l.flushMu.Unlock()
+			l.Flush()
 		case <-ctx.Done():
-			l.flushMu.Lock()
 			l.async.Store(false)
-			l.drain()
-			l.flushMu.Unlock()
+			l.Flush()
 			return nil
 		}
 	}
@@ -288,8 +282,8 @@ func (l *Logger) Run(ctx context.Context) error {
 // from hot paths.
 func (l *Logger) Flush() {
 	l.flushMu.Lock()
+	defer l.flushMu.Unlock() // also when a sink panics
 	l.drain()
-	l.flushMu.Unlock()
 }
 
 // Console returns a writer for text that belongs on the console but is not a
@@ -379,11 +373,23 @@ func (l *Logger) kick() {
 	// one) already is. The dirty flag guarantees that holder looks again, so
 	// the record is never stranded.
 	l.dirty.Store(true)
-	for l.dirty.Load() && l.flushMu.TryLock() {
-		l.dirty.Store(false)
-		l.drain()
-		l.flushMu.Unlock()
+	for l.dirty.Load() {
+		if !l.tryFlush() {
+			return
+		}
 	}
+}
+
+// tryFlush is Flush unless another goroutine is draining, which it reports as
+// false.
+func (l *Logger) tryFlush() bool {
+	if !l.flushMu.TryLock() {
+		return false
+	}
+	defer l.flushMu.Unlock()
+	l.dirty.Store(false)
+	l.drain()
+	return true
 }
 
 // drain writes every queue out. The caller holds flushMu.
