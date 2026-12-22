@@ -3,7 +3,10 @@
 
 package supervise
 
-import "context"
+import (
+	"context"
+	"slices"
+)
 
 // State is the lifecycle state of a supervised child as reported by
 // [Supervisor.Snapshot].
@@ -111,6 +114,7 @@ type Tree struct {
 // child, only on the supervisor loop.
 func (s *Supervisor) Snapshot() Tree {
 	t := s.snapshot()
+	t.Children = slices.Clone(t.Children) // the final tree is shared
 	for i := range t.Children {
 		if sub := t.Children[i].sub; sub != nil {
 			st := sub.Snapshot()
