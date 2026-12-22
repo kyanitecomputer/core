@@ -39,6 +39,8 @@ go get src.kyanite.computer/core
 | `telemetry/otlp` | Allocation-free OTLP protobuf encoder for logs, traces and metrics, and a slog bridge (`otlpslog`) |
 | `fsm` | Generic compiled hierarchical state machine with snapshot/restore and DOT/Mermaid export |
 | `cfgstore` | Scree-backed typed configuration store |
+| `identity` | The one account store of a device: roles, argon2id passwords, login backoff, audit events; one Scree record per account |
+| `passhash` | argon2id password hashing at a cost sized for a BMC |
 | `ramnor` | RAM-backed block device for Scree |
 | `netstack` | lneto TCP/IP stack on an Ethernet device: TCP and UDP sockets for `net.SocketFunc`, DHCP |
 | `console` | Shared interactive console |
