@@ -24,6 +24,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -72,7 +74,8 @@ type Options struct {
 	// ReconnectWait is the delay between reconnect attempts. Defaults to 2s.
 	ReconnectWait time.Duration
 	// MaxReconnects caps reconnect attempts; 0 selects the device default of
-	// unlimited, matching a permanent on-node service.
+	// unlimited, matching a permanent on-node service. Unlimited includes
+	// attempts after the server refused the credentials.
 	MaxReconnects int
 	// Timeout bounds the initial connect (and each dial). Defaults to 5s.
 	Timeout time.Duration
@@ -101,6 +104,8 @@ func (o *Options) Normalize() {
 // concurrent use (the underlying *nats.Conn is). Close (or Drain) it when done.
 type Conn struct {
 	nc *nats.Conn
+	// closing is set once the owner closes or drains the connection.
+	closing atomic.Bool
 }
 
 // Connect opens a connection using opts. Exactly one transport must be set.
@@ -113,12 +118,23 @@ func Connect(opts Options) (*Conn, error) {
 	}
 	opts.Normalize()
 
+	c := &Conn{}
 	natsOpts := []nats.Option{
 		nats.Name(opts.Name),
 		nats.CustomInboxPrefix(opts.InboxPrefix),
 		nats.ReconnectWait(opts.ReconnectWait),
 		nats.MaxReconnects(opts.MaxReconnects),
 		nats.Timeout(opts.Timeout),
+		nats.ClosedHandler(func(nc *nats.Conn) {
+			// LastError may be an old one when the owner closes.
+			if err := nc.LastError(); err != nil && !c.closing.Load() {
+				slog.Warn("bus: connection closed", "name", nc.Opts.Name, "err", err)
+			}
+		}),
+	}
+	if opts.MaxReconnects < 0 {
+		// By default the second refusal in a row closes the connection.
+		natsOpts = append(natsOpts, nats.IgnoreAuthErrorAbort())
 	}
 	if opts.InProcess != nil {
 		natsOpts = append(natsOpts, nats.InProcessServer(opts.InProcess))
@@ -145,7 +161,8 @@ func Connect(opts Options) (*Conn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("bus: connect: %w", err)
 	}
-	return &Conn{nc: nc}, nil
+	c.nc = nc
+	return c, nil
 }
 
 // NATS returns the underlying connection for advanced use (JetStream setup,
@@ -182,7 +199,13 @@ func (c *Conn) Connected() bool { return c.nc.IsConnected() }
 
 // Drain unsubscribes and flushes in-flight messages, then closes. Prefer it over
 // Close for a graceful shutdown of a service.
-func (c *Conn) Drain() error { return c.nc.Drain() }
+func (c *Conn) Drain() error {
+	c.closing.Store(true)
+	return c.nc.Drain()
+}
 
 // Close tears down the connection immediately.
-func (c *Conn) Close() { c.nc.Close() }
+func (c *Conn) Close() {
+	c.closing.Store(true)
+	c.nc.Close()
+}

@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nats-io/nats.go"
+
 	"src.kyanite.computer/core/bus"
 	"src.kyanite.computer/core/testkit/natstest"
 )
@@ -127,5 +129,37 @@ func TestServiceValidation(t *testing.T) {
 	}
 	if err := svc.AddEndpoint(bus.EndpointConfig{Name: "x"}); !errors.Is(err, bus.ErrNoHandler) {
 		t.Fatalf("no-handler endpoint err = %v, want ErrNoHandler", err)
+	}
+}
+
+func TestServiceStopsWithItsConnection(t *testing.T) {
+	srv := natstest.Start(t, natstest.Config{})
+	for name, end := range map[string]func(*bus.Conn){
+		"close": (*bus.Conn).Close,
+		"drain": func(c *bus.Conn) { _ = c.Drain() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c, err := bus.Connect(bus.Options{InProcess: srv})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(c.Close)
+			// The service stops itself before it calls the handler it replaced.
+			closed := make(chan struct{})
+			c.NATS().SetClosedHandler(func(*nats.Conn) { close(closed) })
+			svc, err := c.AddService(bus.ServiceConfig{Name: "greeter"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			end(c)
+			select {
+			case <-closed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("closed handler not called")
+			}
+			if !svc.Stopped() {
+				t.Error("service still runs")
+			}
+		})
 	}
 }
