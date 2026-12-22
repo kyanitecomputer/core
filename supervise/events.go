@@ -4,8 +4,11 @@ package supervise
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
+
+	"src.kyanite.computer/core/telemetry/keys"
 )
 
 // EventKind classifies a supervision lifecycle event.
@@ -145,6 +148,9 @@ func logEvent(l *slog.Logger, e Event) {
 	}
 	if e.Err != nil {
 		attrs = append(attrs, slog.String("error", e.Err.Error()))
+		if stack := stackOf(e.Err); stack != nil {
+			attrs = append(attrs, slog.String(keys.ExceptionStacktrace, string(stack)))
+		}
 	}
 	level := slog.LevelInfo
 	switch e.Kind {
@@ -154,4 +160,19 @@ func logEvent(l *slog.Logger, e Event) {
 		level = slog.LevelWarn
 	}
 	l.LogAttrs(context.Background(), level, "supervise", attrs...)
+}
+
+// stackOf returns the stack of the goroutine that err reports as ended by a
+// panic or Goexit, or nil. A stack that err only carries in a [SiblingFailure]
+// is left out: it is logged for the sibling.
+func stackOf(err error) []byte {
+	sibling, _ := errors.AsType[*SiblingFailure](err)
+	own := func(e error) bool { return sibling == nil || !errors.Is(sibling, e) }
+	if pe, ok := errors.AsType[*PanicError](err); ok && own(pe) {
+		return pe.Stack
+	}
+	if ge, ok := errors.AsType[*GoexitError](err); ok && own(ge) {
+		return ge.Stack
+	}
+	return nil
 }
