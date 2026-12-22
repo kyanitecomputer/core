@@ -3,10 +3,12 @@
 package auth
 
 import (
+	"encoding/base64"
 	"errors"
 	"time"
 
 	"github.com/nats-io/jwt/v2"
+	"github.com/nats-io/nkeys"
 )
 
 // ErrCalloutIncomplete is returned by [NewCallout] when a required component is
@@ -41,9 +43,10 @@ type CalloutConfig struct {
 }
 
 // Callout answers NATS auth-callout requests for LOCAL principals: it decodes
-// the server's authorization request, resolves the connecting actor by its
-// per-boot NKey, compiles its permissions, and mints a signed response — or a
-// signed denial. Deny is the default at every branch (architecture §6.3).
+// the server's authorization request, checks that the connecting actor holds the
+// NKey it presents, resolves it by that per-boot NKey, compiles its permissions,
+// and mints a signed response — or a signed denial. Deny is the default at every
+// branch (architecture §6.3).
 //
 // It is single-owner (driven from the auth actor goroutine). This slice covers
 // the LOCAL plane without XKey encryption; OPER token resolution and XKey are
@@ -99,6 +102,9 @@ func (c *Callout) Handle(requestJWT string) (string, error) {
 	if connNKey == "" {
 		return c.issuer.Deny(userNKey, serverID, "no nkey presented")
 	}
+	if err := verifyNonce(connNKey, req.ClientInformation.Nonce, req.ConnectOptions.SignedNonce); err != nil {
+		return c.issuer.Deny(userNKey, serverID, "invalid nkey signature")
+	}
 	pr, ok := c.registry.Lookup(connNKey)
 	if !ok {
 		return c.issuer.Deny(userNKey, serverID, "unknown principal")
@@ -115,4 +121,22 @@ func (c *Callout) Handle(requestJWT string) (string, error) {
 		Permissions: perm,
 		TTL:         c.ttl,
 	})
+}
+
+// verifyNonce checks sig, the signature of the server's nonce by the holder of
+// publicKey. The server checks only the keys in its own configuration and
+// leaves the others to the callout. It sends no nonce for an absent signature.
+func verifyNonce(publicKey, nonce, sig string) error {
+	if nonce == "" || sig == "" {
+		return errors.New("auth: nonce not signed")
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(sig)
+	if err != nil {
+		return err
+	}
+	kp, err := nkeys.FromPublicKey(publicKey)
+	if err != nil {
+		return err
+	}
+	return kp.Verify([]byte(nonce), raw)
 }
