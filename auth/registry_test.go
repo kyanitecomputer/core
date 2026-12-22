@@ -4,6 +4,9 @@ package auth
 
 import (
 	"errors"
+	"net"
+	"strconv"
+	"sync"
 	"testing"
 )
 
@@ -68,5 +71,53 @@ func TestRegistryRevokeUnknown(t *testing.T) {
 	// Revoking an unknown key still tombstones its value.
 	if !r.Revoked("Uzzz") {
 		t.Fatal("unknown key not tombstoned")
+	}
+}
+
+func TestRegistryConcurrentUse(t *testing.T) {
+	r := NewLocalRegistry()
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Go(func() {
+			for i := range 100 {
+				key := strconv.Itoa(g) + "-" + strconv.Itoa(i)
+				if err := r.Register(key, Principal{Name: key}); err != nil {
+					t.Error(err)
+				}
+				if pr, ok := r.Lookup(key); !ok || pr.Name != key {
+					t.Errorf("Lookup(%q) = %+v, %v", key, pr, ok)
+				}
+				r.Revoke(key)
+				if !r.Revoked(key) {
+					t.Errorf("%q is not revoked", key)
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if n := r.Len(); n != 0 {
+		t.Errorf("Len = %d, want 0", n)
+	}
+}
+
+// refusing is an in-process server that takes no connection.
+type refusing struct{}
+
+func (refusing) InProcessConn() (net.Conn, error) { return nil, net.ErrClosed }
+
+func TestConnectLocalFailureLeavesNoRegistration(t *testing.T) {
+	policy, err := NewPolicy().Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := NewPlane(PlaneConfig{Policy: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ConnectLocal(refusing{}, "thermal"); err == nil {
+		t.Fatal("ConnectLocal succeeded without a server")
+	}
+	if n := p.registry.Len(); n != 0 {
+		t.Errorf("%d keys are still registered", n)
 	}
 }

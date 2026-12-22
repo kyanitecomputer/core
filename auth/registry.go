@@ -2,6 +2,8 @@
 
 package auth
 
+import "sync"
+
 // LocalRegistry maps per-boot public NKeys to LOCAL principals (architecture
 // §7). At boot the runtime generates one ephemeral Ed25519 NKey per declared
 // child that needs a connection, registers its public key and capability set
@@ -13,9 +15,10 @@ package auth
 // child cannot leave a zombie authenticated connection with stale permissions
 // (the caller kicks the revoked connection separately).
 //
-// It is single-owner — driven from the auth actor goroutine — and holds no
-// locks, matching the zero-mutex discipline of supervise and fsm.
+// It is safe for concurrent use: the callout looks keys up on its own goroutine
+// while actors register.
 type LocalRegistry struct {
+	mu      sync.Mutex
 	byKey   map[string]Principal
 	revoked map[string]struct{}
 }
@@ -36,6 +39,8 @@ func (r *LocalRegistry) Register(publicKey string, pr Principal) error {
 	if publicKey == "" {
 		return ErrEmptyKey
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if _, ok := r.revoked[publicKey]; ok {
 		return ErrKeyRevoked
 	}
@@ -48,6 +53,8 @@ func (r *LocalRegistry) Register(publicKey string, pr Principal) error {
 
 // Lookup returns the principal registered for publicKey.
 func (r *LocalRegistry) Lookup(publicKey string) (Principal, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	pr, ok := r.byKey[publicKey]
 	return pr, ok
 }
@@ -56,6 +63,8 @@ func (r *LocalRegistry) Lookup(publicKey string) (Principal, bool) {
 // returns the principal that was registered (for the caller to kick its
 // connection) and whether a registration existed.
 func (r *LocalRegistry) Revoke(publicKey string) (Principal, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	pr, ok := r.byKey[publicKey]
 	if ok {
 		delete(r.byKey, publicKey)
@@ -68,9 +77,15 @@ func (r *LocalRegistry) Revoke(publicKey string) (Principal, bool) {
 
 // Revoked reports whether publicKey has been tombstoned.
 func (r *LocalRegistry) Revoked(publicKey string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	_, ok := r.revoked[publicKey]
 	return ok
 }
 
 // Len returns the number of currently registered (non-revoked) principals.
-func (r *LocalRegistry) Len() int { return len(r.byKey) }
+func (r *LocalRegistry) Len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.byKey)
+}
