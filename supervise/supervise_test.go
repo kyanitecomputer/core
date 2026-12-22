@@ -4,12 +4,14 @@
 package supervise
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
 	"runtime"
 	"runtime/pprof"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -803,6 +805,64 @@ func TestLogger(t *testing.T) {
 				t.Errorf("Live = %d, want the logger goroutine gone", got)
 			}
 		})
+	})
+}
+
+func TestLoggerRecordsTheStack(t *testing.T) {
+	tests := []struct {
+		name string
+		kind exitKind
+		want bool
+	}{
+		{"panic", exitPanic, true},
+		{"goexit", exitGoexit, true},
+		{"error", exitError, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			s := newTestSupervisor(t, func(c *Config) { c.Logger = slog.New(slog.NewTextHandler(&buf, nil)) })
+			var runs atomic.Int64
+			mustAdd(t, s, Spec{Name: "child", Restart: Temporary, Start: scripted(&runs, tt.kind)})
+			_ = s.Run(t.Context())
+			hasStack := strings.Contains(buf.String(), keys.ExceptionStacktrace) && strings.Contains(buf.String(), "supervise.scripted")
+			if hasStack != tt.want {
+				t.Errorf("log names the failing function = %v, want %v:\n%s", hasStack, tt.want, buf.String())
+			}
+		})
+	}
+}
+
+func TestLoggerRecordsAStackOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		s := newTestSupervisor(t, func(c *Config) {
+			c.Strategy = OneForAll
+			c.Logger = slog.New(slog.NewTextHandler(&buf, nil))
+		})
+		var runs atomic.Int64
+		mustAdd(t, s, Spec{Name: "spawns", Start: func(ctx context.Context) error {
+			if runs.Add(1) > 1 {
+				return blockUntilDone(ctx)
+			}
+			// The supervisor logs nothing for the future itself.
+			_, err := s.Spawn("future", func(context.Context) (int, error) { panic("kaboom") }).Wait(ctx)
+			return err
+		}})
+		for _, name := range []string{"a", "b"} {
+			mustAdd(t, s, Spec{Name: name, Start: func(ctx context.Context) error {
+				<-ctx.Done()
+				return context.Cause(ctx)
+			}})
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		errc := runAsync(ctx, s)
+		synctest.Sleep(settle)
+		cancel()
+		<-errc
+		if n := strings.Count(buf.String(), keys.ExceptionStacktrace); n != 1 {
+			t.Errorf("the stack was logged %d times, want 1:\n%s", n, buf.String())
+		}
 	})
 }
 
