@@ -163,7 +163,9 @@ func (s *Supervisor) running() *loop {
 // supervisor failed, the ctx error on external cancellation, or nil if all
 // children completed cleanly. It returns within the largest shutdown grace
 // after cancellation; a child that outlives its grace is a straggler counted
-// by [Stats.Live].
+// by [Stats.Live]. The Run of a nested supervisor returns an *AbandonedError
+// for such a child with the [Hold] policy, whatever stopped it, so that the
+// parent does not start the subtree again next to it.
 func (s *Supervisor) Run(ctx context.Context) error {
 	l, err := s.begin(ctx)
 	if err != nil {
@@ -177,6 +179,8 @@ func (s *Supervisor) Run(ctx context.Context) error {
 		if pumped != nil {
 			<-pumped
 		}
+	} else if err := l.straggler(); err != nil {
+		return err
 	}
 	if l.failure != nil {
 		return l.failure
