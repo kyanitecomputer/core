@@ -22,6 +22,7 @@ import (
 
 	gossh "golang.org/x/crypto/ssh"
 
+	"src.kyanite.computer/core/cfgstore"
 	"src.kyanite.computer/core/cryptopolicy"
 )
 
@@ -31,12 +32,26 @@ type memStore map[string][]byte
 func (m memStore) Get(k string) ([]byte, error) {
 	v, ok := m[k]
 	if !ok {
-		return nil, errors.New("not found")
+		return nil, cfgstore.ErrNotFound
 	}
 	return v, nil
 }
 
 func (m memStore) Set(k string, v []byte) error { m[k] = v; return nil }
+
+// failStore is a memStore whose value under key cannot be read.
+type failStore struct {
+	memStore
+	key string
+	err error
+}
+
+func (s failStore) Get(k string) ([]byte, error) {
+	if k == s.key {
+		return nil, s.err
+	}
+	return s.memStore.Get(k)
+}
 
 func newServer(t testing.TB, store memStore, cfg Config) *Server {
 	t.Helper()
@@ -546,12 +561,31 @@ func TestKeyExchangeMLKEM1024P384(t *testing.T) {
 	}
 }
 
+func TestStoreReadErrorIsAnError(t *testing.T) {
+	errRead := errors.New("flash read error")
+	for _, key := range []string{keyPassword, keyAuthorizedKs, hostKeyKinds[HostKeyECDSAP384].slot} {
+		t.Run(key, func(t *testing.T) {
+			store := memStore{key: []byte("stored")}
+			if _, err := New(failStore{store, key, errRead}, nil); !errors.Is(err, errRead) {
+				t.Errorf("New = %v, want %v", err, errRead)
+			}
+			if got := string(store[key]); got != "stored" {
+				t.Errorf("stored value is now %q", got)
+			}
+		})
+	}
+}
+
 func FuzzLoadAuthorizedKeys(f *testing.F) {
 	key := signerOf(f, ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))).PublicKey()
 	f.Add([]byte(base64.StdEncoding.EncodeToString(key.Marshal()) + "\n# comment\n\nnot base64"))
 	f.Add([]byte("AAAA"))
 	f.Fuzz(func(t *testing.T, raw []byte) {
-		for _, k := range loadAuthorizedKeys(memStore{keyAuthorizedKs: raw}) {
+		keys, err := loadAuthorizedKeys(memStore{keyAuthorizedKs: raw})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, k := range keys {
 			if k == nil {
 				t.Fatal("nil key")
 			}

@@ -84,13 +84,16 @@ var hostKeyKinds = map[string]hostKeyKind{
 }
 
 // loadOrGenHostKey loads the host key of the given algorithm from store, or
-// generates a new one and saves it. A stored key that does not parse is an
-// error, not a reason to replace the server's identity.
+// generates a new one and saves it. A stored key that cannot be read or does
+// not parse is an error, not a reason to replace the server's identity.
 func loadOrGenHostKey(store KeyStore, algo string) (gossh.Signer, error) {
 	kind := hostKeyKinds[algo]
-	raw, err := store.Get(kind.slot)
+	raw, err := load(store, kind.slot)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", algo, err)
+	}
 	var key crypto.Signer
-	if err != nil || len(raw) == 0 {
+	if len(raw) == 0 {
 		key, err = kind.generate()
 		if err != nil {
 			return nil, fmt.Errorf("%s: generate: %w", algo, err)

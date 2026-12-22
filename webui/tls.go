@@ -8,12 +8,15 @@ import (
 	"net"
 	"net/http"
 
+	"src.kyanite.computer/core/cfgstore"
 	"src.kyanite.computer/core/pqtls"
 )
 
 // CertStore is the minimal persistence needed for the TLS material.
 // cfgstore.Store satisfies it directly (as does sshd.KeyStore).
 type CertStore interface {
+	// Get returns the value of key. Only an error that wraps
+	// [cfgstore.ErrNotFound] says that there is none.
 	Get(key string) ([]byte, error)
 	Set(key string, val []byte) error
 }
@@ -34,7 +37,7 @@ const (
 // P-384 certificate, then the ML-DSA-65 one unless mldsa is false.
 func deviceConfig(store CertStore, hosts []string, mldsa bool) pqtls.DeviceConfig {
 	cfg := pqtls.DefaultDeviceConfig(hosts...)
-	cfg.Store = lenient{store}
+	cfg.Store = certStore{store}
 	cfg.Certs = []pqtls.DeviceCert{{Type: pqtls.ECDSAP384, Slot: pqtls.Slot{Cert: keyTLSCert, Key: keyTLSKey}}}
 	if mldsa {
 		// ML-DSA-65 is the NIST category 3 set, matching P-384, and its
@@ -46,25 +49,35 @@ func deviceConfig(store CertStore, hosts []string, mldsa bool) pqtls.DeviceConfi
 	return cfg
 }
 
-// lenient adapts a CertStore, whose Get does not tell a missing key from a
-// failure, to [pqtls.Store]: every Get error is a missing key.
-type lenient struct{ CertStore }
+// errRead marks the error of a CertStore that could not be read.
+var errRead = errors.New("read certificate store")
 
-func (l lenient) Get(key string) ([]byte, error) {
-	v, err := l.CertStore.Get(key)
-	if err != nil {
+// certStore adapts a CertStore to [pqtls.Store], where a missing key is no
+// error.
+type certStore struct{ CertStore }
+
+func (s certStore) Get(key string) ([]byte, error) {
+	v, err := s.CertStore.Get(key)
+	if errors.Is(err, cfgstore.ErrNotFound) {
 		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s: %w", errRead, key, err)
 	}
 	return v, nil
 }
 
-// provision is [pqtls.Provision] that reports a certificate it could not
-// persist on the console: the pair is still served and made again at the
-// next start.
+// provision is [pqtls.Provision] that fails if the store cannot be read, as it
+// may hold an operator's certificate. A certificate it could not persist is
+// reported on the console: the pair is still served and made again at the next
+// start.
 func provision(store CertStore, hosts []string, mldsa bool) ([]tls.Certificate, error) {
 	certs, res, err := pqtls.Provision(deviceConfig(store, hosts, mldsa))
 	if err != nil {
 		return nil, fmt.Errorf("webui: %w", err)
+	}
+	if errors.Is(res.SaveErr, errRead) {
+		return nil, fmt.Errorf("webui: %w", res.SaveErr)
 	}
 	if res.SaveErr != nil {
 		println("[web] WARNING: could not persist TLS cert:", res.SaveErr.Error())
