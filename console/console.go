@@ -168,15 +168,17 @@ func (s *Shell) runLoop(r io.Reader) {
 		}
 		c := buf[0]
 
-		// VT100 escape sequences: ESC '[' <params> <final>, final a letter or '~'.
+		// VT100 escape sequences: ESC '[' <params> <final>, final 0x40 to 0x7e.
 		if len(escBuf) > 0 {
-			escBuf = append(escBuf, c)
+			if len(escBuf) < 3 { // only the first parameter byte matters
+				escBuf = append(escBuf, c)
+			}
 			if len(escBuf) == 2 && c != '[' {
 				escBuf = escBuf[:0] // not a CSI sequence we handle
 				continue
 			}
 			final := c
-			if len(escBuf) < 3 || !(final >= 'A' && final <= 'Z' || final == '~') {
+			if len(escBuf) < 3 || final < 0x40 || final > 0x7e {
 				continue // still collecting
 			}
 			switch {
