@@ -15,6 +15,9 @@ const (
 	defaultMemoryLimit   = 64 * 1024 * 1024
 	defaultStoreLimit    = 64 * 1024 * 1024
 	defaultMaxPayload    = 256 * 1024
+	// defaultMaxPending is what the server queues for a client before it drops
+	// it as a slow consumer: a few messages of the maximum size with headers.
+	defaultMaxPending = 4 * defaultMaxPayload
 )
 
 // Options returns bounded NATS server options for the management plane.
@@ -29,9 +32,9 @@ func Options(storeDir string) *server.Options {
 		JetStreamMaxMemory:     defaultMemoryLimit,
 		JetStreamMaxStore:      defaultStoreLimit,
 		MaxConn:                16,
-		MaxControlLine:         512,
+		MaxControlLine:         server.MAX_CONTROL_LINE_SIZE,
 		MaxPayload:             defaultMaxPayload,
-		MaxPending:             defaultMaxPayload,
+		MaxPending:             defaultMaxPending,
 		WriteDeadline:          10 * time.Second,
 		Websocket: server.WebsocketOpts{
 			Host:             "0.0.0.0",

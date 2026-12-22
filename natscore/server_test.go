@@ -2,6 +2,7 @@ package natscore_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,32 @@ func TestStartAcceptsClient(t *testing.T) {
 		t.Fatalf("nats.Connect() error = %v", err)
 	}
 	nc.Close()
+}
+
+// TestOptionsLimits checks that a client may use the limits the server
+// advertises.
+func TestOptionsLimits(t *testing.T) {
+	srv := natstest.Start(t, natstest.Config{})
+	t.Run("message of the maximum size", func(t *testing.T) {
+		nc := srv.Connect(t)
+		sub, err := nc.SubscribeSync("big")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := nc.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		pub := srv.Connect(t)
+		if err := pub.Publish("big", make([]byte, pub.MaxPayload())); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sub.NextMsg(5 * time.Second); err != nil {
+			t.Errorf("message not delivered: %v", err)
+		}
+	})
+	t.Run("long token", func(t *testing.T) {
+		srv.Connect(t, nats.Token(strings.Repeat("a", 2048)))
+	})
 }
 
 func TestScreeJetStreamStore(t *testing.T) {
