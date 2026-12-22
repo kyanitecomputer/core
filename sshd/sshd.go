@@ -64,6 +64,7 @@ import (
 	"bytes"
 	"crypto/rsa"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -71,12 +72,15 @@ import (
 
 	gossh "golang.org/x/crypto/ssh"
 
+	"src.kyanite.computer/core/cfgstore"
 	"src.kyanite.computer/core/cryptopolicy"
 )
 
 // KeyStore is the minimal interface required to persist SSH keys.
 // cfgstore.Store satisfies this interface directly.
 type KeyStore interface {
+	// Get returns the value of key. Only an error that wraps
+	// [cfgstore.ErrNotFound] says that there is none.
 	Get(key string) ([]byte, error)
 	Set(key string, val []byte) error
 }
@@ -105,9 +109,9 @@ type Server struct {
 //   - store is used to persist the host keys, password, and authorized keys.
 //   - shellFn is called for each accepted interactive session.
 //
-// If host key generation fails (e.g. crypto/rand not seeded on first boot),
-// New returns an error and the caller should retry or fall back to serial
-// console only.
+// If the store cannot be read or host key generation fails (e.g. crypto/rand
+// not seeded on first boot), New returns an error and the caller should retry
+// or fall back to serial console only.
 func New(store KeyStore, shellFn ShellFunc) (*Server, error) {
 	return NewWithConfig(store, shellFn, DefaultConfig())
 }
@@ -128,8 +132,14 @@ func NewWithConfig(store KeyStore, shellFn ShellFunc, cfg Config) (*Server, erro
 		signers[algo] = signer
 	}
 
-	password := loadPassword(store)
-	authorizedKeys := loadAuthorizedKeys(store)
+	password, err := loadPassword(store)
+	if err != nil {
+		return nil, fmt.Errorf("sshd: password: %w", err)
+	}
+	authorizedKeys, err := loadAuthorizedKeys(store)
+	if err != nil {
+		return nil, fmt.Errorf("sshd: authorized keys: %w", err)
+	}
 
 	base := gossh.ServerConfig{
 		PublicKeyAuthAlgorithms: cfg.PublicKeyAlgorithms,
@@ -299,20 +309,33 @@ func (s *Server) handleSession(ch gossh.Channel, reqs <-chan *gossh.Request) {
 
 // --- key management ---------------------------------------------------------
 
-// loadPassword returns the stored SSH password or the default "admin".
-func loadPassword(store KeyStore) string {
-	if v, err := store.Get(keyPassword); err == nil && len(v) > 0 {
-		return string(v)
+// load returns the value of key, or nil if the store has none.
+func load(store KeyStore, key string) ([]byte, error) {
+	v, err := store.Get(key)
+	if errors.Is(err, cfgstore.ErrNotFound) {
+		return nil, nil
 	}
-	return "admin"
+	return v, err
+}
+
+// loadPassword returns the stored SSH password or the default "admin".
+func loadPassword(store KeyStore) (string, error) {
+	v, err := load(store, keyPassword)
+	if err != nil {
+		return "", err
+	}
+	if len(v) == 0 {
+		return "admin", nil
+	}
+	return string(v), nil
 }
 
 // loadAuthorizedKeys returns the list of authorized public keys from the store.
 // Keys are stored one per line, base64-encoded (ssh.PublicKey.Marshal() output).
-func loadAuthorizedKeys(store KeyStore) []gossh.PublicKey {
-	raw, err := store.Get(keyAuthorizedKs)
-	if err != nil || len(raw) == 0 {
-		return nil
+func loadAuthorizedKeys(store KeyStore) ([]gossh.PublicKey, error) {
+	raw, err := load(store, keyAuthorizedKs)
+	if err != nil {
+		return nil, err
 	}
 	var keys []gossh.PublicKey
 	for line := range strings.SplitSeq(string(raw), "\n") {
@@ -333,5 +356,5 @@ func loadAuthorizedKeys(store KeyStore) []gossh.PublicKey {
 		}
 		keys = append(keys, key)
 	}
-	return keys
+	return keys, nil
 }

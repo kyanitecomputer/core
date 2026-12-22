@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -9,6 +10,8 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
+	"maps"
 	"math/big"
 	"net"
 	"net/http"
@@ -16,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"src.kyanite.computer/core/cfgstore"
 	"src.kyanite.computer/core/pqtls"
 )
 
@@ -25,11 +29,25 @@ type memStore map[string][]byte
 func (m memStore) Get(k string) ([]byte, error) {
 	v, ok := m[k]
 	if !ok {
-		return nil, http.ErrNoCookie // any non-nil error signals "absent"
+		return nil, cfgstore.ErrNotFound
 	}
 	return v, nil
 }
 func (m memStore) Set(k string, v []byte) error { m[k] = v; return nil }
+
+// failStore is a memStore whose value under key cannot be read.
+type failStore struct {
+	memStore
+	key string
+	err error
+}
+
+func (s failStore) Get(k string) ([]byte, error) {
+	if k == s.key {
+		return nil, s.err
+	}
+	return s.memStore.Get(k)
+}
 
 func TestCertificateGeneratesAndPersists(t *testing.T) {
 	store := memStore{}
@@ -263,6 +281,25 @@ func TestCertificateReusesPersisted(t *testing.T) {
 	// Same persisted material ⇒ identical leaf DER (no regeneration).
 	if string(c1.Certificate[0]) != string(c2.Certificate[0]) {
 		t.Fatal("certificate regenerated instead of reused")
+	}
+}
+
+func TestStoreReadErrorIsAnError(t *testing.T) {
+	stored := memStore{}
+	if _, err := Certificates(stored, []string{"host"}); err != nil {
+		t.Fatal(err)
+	}
+	errFlash := errors.New("flash read error")
+	for key := range stored {
+		t.Run(key, func(t *testing.T) {
+			store := maps.Clone(stored)
+			if _, err := Certificates(failStore{store, key, errFlash}, []string{"host"}); !errors.Is(err, errFlash) {
+				t.Errorf("Certificates = %v, want %v", err, errFlash)
+			}
+			if !maps.EqualFunc(store, stored, bytes.Equal) {
+				t.Error("the stored certificates changed")
+			}
+		})
 	}
 }
 
