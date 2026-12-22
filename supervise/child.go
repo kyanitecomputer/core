@@ -4,6 +4,7 @@ package supervise
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"src.kyanite.computer/core/supervise/internal/ring"
@@ -52,8 +53,9 @@ const (
 	// next to the first. When the goroutine finally exits, the restart policy
 	// applies as if it had exited in time. If [Spec.HoldLimit] elapses first
 	// the supervisor fails with an *AbandonedError, which parents propagate
-	// instead of restarting. Use it for anything that owns hardware, a socket,
-	// a file or a lock.
+	// instead of restarting. A nested supervisor that shuts down does not wait
+	// for the limit: it reports the child after the grace. Use Hold for
+	// anything that owns hardware, a socket, a file or a lock.
 	Hold AbandonPolicy = iota
 	// Replace starts a new incarnation while the old goroutine still runs. Use
 	// it only for stateless, idempotent children.
@@ -149,6 +151,10 @@ type child struct {
 
 	stopRequested  bool // Stop was called: do not restart on exit
 	restartPending bool // part of an in-progress group restart
+
+	// straggler is set while a [Hold] child, or one in the subtree, may still
+	// run although nothing waits for it any more.
+	straggler *AbandonedError
 }
 
 // active reports whether the supervisor is still waiting on this child (a guard
@@ -161,4 +167,14 @@ func (c *child) active() bool {
 	default:
 		return false
 	}
+}
+
+// leftBehind returns the error of the child that a subtree gave up on, if err
+// is how the subtree c ended, or nil.
+func (c *child) leftBehind(err error) *AbandonedError {
+	if c.spec.sub == nil {
+		return nil
+	}
+	ae, _ := errors.AsType[*AbandonedError](err)
+	return ae
 }

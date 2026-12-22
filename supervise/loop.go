@@ -4,7 +4,6 @@ package supervise
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math/rand/v2"
 	"time"
@@ -162,18 +161,31 @@ func (l *loop) handleExit(m exitMsg) {
 	if c == nil {
 		return
 	}
-	if m.gen != c.gen || c.state == stAbandoned {
-		// The goroutine of an incarnation the loop already gave up on.
-		l.emit(Event{Kind: EventLateReap, Child: c.spec.Name, Err: m.err})
-		return
+	kind := EventExited
+	if m.gen != c.gen || c.state == stAbandoned || c.state == stHeld {
+		kind = EventLateReap
 	}
-	if c.state == stHeld {
-		l.emit(Event{Kind: EventLateReap, Child: c.spec.Name, Err: m.err})
+	l.emit(Event{Kind: kind, Child: c.spec.Name, Err: m.err})
+	if m.gen != c.gen {
+		return // an incarnation that was replaced
+	}
+	c.straggler = c.leftBehind(m.err)
+	switch {
+	case c.state == stAbandoned:
+		return // the loop no longer waits for it
+	case c.straggler != nil:
+		// Restarting the subtree would put a second owner on the resource.
+		c.state = stDone
+		c.restartPending = false
+		l.active--
+		if !l.shutting && !c.stopRequested {
+			l.fail(c.straggler)
+		}
+		return
+	case c.state == stHeld:
 		l.release(c)
 		return
 	}
-
-	l.emit(Event{Kind: EventExited, Child: c.spec.Name, Err: m.err})
 	l.resetBackoff(c)
 
 	if c.state == stStopping {
@@ -186,15 +198,6 @@ func (l *loop) handleExit(m exitMsg) {
 		}
 		c.state = stDone
 		l.active--
-		return
-	}
-
-	if ae, ok := errors.AsType[*AbandonedError](m.err); ok && c.spec.sub != nil {
-		// A subtree gave up on a child it could not stop: restarting the
-		// subtree would put a second owner on that resource.
-		c.state = stDone
-		l.active--
-		l.fail(ae)
 		return
 	}
 
@@ -241,6 +244,17 @@ func (l *loop) release(c *child) {
 	}
 	c.state = stDone
 	l.active--
+}
+
+// straggler returns the error of a child whose resource may still be in use, or
+// nil.
+func (l *loop) straggler() error {
+	for _, id := range l.order {
+		if ae := l.children[id].straggler; ae != nil {
+			return ae
+		}
+	}
+	return nil
 }
 
 // shouldRestart applies a restart policy to an exit reason.
@@ -472,10 +486,11 @@ func (l *loop) handleTimer() {
 // its whole grace period.
 func (l *loop) abandon(c *child) {
 	grace := l.graceFor(c)
-	l.emit(Event{
-		Kind: EventAbandoned, Child: c.spec.Name, Extra: grace,
-		Err: &AbandonedError{Child: c.spec.Name, Elapsed: grace},
-	})
+	err := &AbandonedError{Child: c.spec.Name, Elapsed: grace}
+	l.emit(Event{Kind: EventAbandoned, Child: c.spec.Name, Extra: grace, Err: err})
+	if c.spec.OnAbandon != Replace {
+		c.straggler = err
+	}
 	switch {
 	case l.shutting:
 		// Run must return within the grace: nothing is held or replaced.
@@ -507,6 +522,7 @@ func (l *loop) replace(c *child) {
 func (l *loop) expireHold(c *child) {
 	err := &AbandonedError{Child: c.spec.Name, Elapsed: l.graceFor(c) + l.holdLimitFor(c)}
 	l.emit(Event{Kind: EventHoldExpired, Child: c.spec.Name, Extra: err.Elapsed, Err: err})
+	c.straggler = err
 	c.state = stAbandoned
 	c.restartPending = false
 	l.active--

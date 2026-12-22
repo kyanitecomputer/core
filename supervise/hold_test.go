@@ -257,6 +257,95 @@ func TestHoldExpiryEscalatesThroughTheTree(t *testing.T) {
 	})
 }
 
+// TestSubtreeKeepsHoldWhenItStops stops a subtree in the ways that make its
+// parent start it again, while its child ignores the cancellation.
+func TestSubtreeKeepsHoldWhenItStops(t *testing.T) {
+	// failing fails once the tree is up, and behaves after its restarts.
+	failing := func(times int64) func(context.Context) error {
+		var runs atomic.Int64
+		return func(ctx context.Context) error {
+			if runs.Add(1) <= times {
+				time.Sleep(grace)
+				return errBoom
+			}
+			return blockUntilDone(ctx)
+		}
+	}
+	// slow outlasts a stalled supervisor next to it.
+	slow := func(ctx context.Context) error {
+		<-ctx.Done()
+		time.Sleep(8 * grace)
+		return nil
+	}
+	tests := []struct {
+		name      string
+		policy    AbandonPolicy
+		depth     int // supervisors between the root and the child
+		exitAfter time.Duration
+		sibling   bool          // of the subtree fails, else of the child
+		stall     time.Duration // of the child's supervisor, before the failure
+		wantLive  int64
+		wantFail  bool
+	}{
+		{name: "group restart", depth: 1, sibling: true, wantLive: 1, wantFail: true},
+		{name: "group restart two levels up", depth: 2, sibling: true, wantLive: 1, wantFail: true},
+		{name: "restart intensity", depth: 1, wantLive: 1, wantFail: true},
+		{name: "group restart of a stalled subtree", depth: 1, sibling: true, stall: 5 * grace, wantLive: 1, wantFail: true},
+		{name: "group restart two levels up of a stalled subtree", depth: 2, sibling: true, stall: 5 * grace, wantLive: 1, wantFail: true},
+		{name: "child exits within the grace", depth: 1, sibling: true, exitAfter: 3 * grace / 2, wantLive: 1},
+		{name: "replace allows a second one", depth: 1, sibling: true, policy: Replace, wantLive: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newStubborn()
+				defer f.let()
+				if tt.exitAfter > 0 {
+					time.AfterFunc(tt.exitAfter, f.let)
+				}
+				sub := newNamedSupervisor(t, "sub", func(c *Config) {
+					c.DefaultShutdown = grace
+					c.Intensity = Intensity{MaxRestarts: 1, Window: time.Minute}
+				})
+				mustAdd(t, sub, Spec{Name: "owner", OnAbandon: tt.policy, Start: f.start})
+				if !tt.sibling {
+					mustAdd(t, sub, Spec{Name: "failing", Start: failing(2)})
+				}
+				owner := sub
+				for range tt.depth - 1 {
+					mid := newNamedSupervisor(t, "mid", func(c *Config) { c.DefaultShutdown = grace })
+					if err := mid.AddSupervisor(sub, Permanent); err != nil {
+						t.Fatal(err)
+					}
+					mustAdd(t, mid, Spec{Name: "slow", Shutdown: 10 * grace, Start: slow})
+					sub = mid
+				}
+				root := newNamedSupervisor(t, "root", func(c *Config) { c.Strategy = OneForAll; c.DefaultShutdown = grace })
+				if err := root.AddSupervisor(sub, Permanent); err != nil {
+					t.Fatal(err)
+				}
+				if tt.sibling {
+					mustAdd(t, root, Spec{Name: "failing", Start: failing(1)})
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				errc := runAsync(ctx, root)
+				synctest.Wait()
+				if err := owner.Stall(ctx, tt.stall); err != nil {
+					t.Fatal(err)
+				}
+				synctest.Sleep(settle)
+				cancel()
+				if _, failed := errors.AsType[*AbandonedError](<-errc); failed != tt.wantFail {
+					t.Errorf("root failed with *AbandonedError = %v, want %v", failed, tt.wantFail)
+				}
+				if got := f.maxLive.Load(); got != tt.wantLive {
+					t.Errorf("%d incarnations of the child ran at once, want %d", got, tt.wantLive)
+				}
+			})
+		})
+	}
+}
+
 func TestStopReleasesAHeldGroupMember(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newStubborn()
