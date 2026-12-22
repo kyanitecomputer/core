@@ -514,6 +514,51 @@ func TestSinkMayLog(t *testing.T) {
 	}
 }
 
+func TestLoggerSurvivesASinkPanic(t *testing.T) {
+	recovered := func(f func()) (v any) {
+		defer func() { v = recover() }()
+		f()
+		return nil
+	}
+	tests := []struct {
+		name string
+		run  func(context.Context, *Logger)
+	}{
+		{"in Run", func(ctx context.Context, l *Logger) {
+			l.async.Store(true) // the record waits for Run
+			l.Slog().Info("bad")
+			_ = l.Run(ctx)
+		}},
+		{"in a logging call", func(_ context.Context, l *Logger) { l.Slog().Info("bad") }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var got []string
+			l, _ := newTestLogger(t, func(c *Config) {
+				c.Extra = []Sink{funcSink{name: "flaky", fn: func(e Entry) error {
+					if e.Message == "bad" {
+						panic("flaky")
+					}
+					got = append(got, e.Message)
+					return nil
+				}}}
+			})
+			if v := recovered(func() { tt.run(t.Context(), l) }); v != "flaky" {
+				t.Fatalf("recovered %v, want the panic of the sink", v)
+			}
+			if !l.flushMu.TryLock() {
+				t.Fatal("the panic left the queues locked")
+			}
+			l.flushMu.Unlock()
+			l.Slog().Info("good")
+			l.Flush()
+			if len(got) != 1 || got[0] != "good" {
+				t.Errorf("sink got %q after the panic, want good", got)
+			}
+		})
+	}
+}
+
 func TestConcurrentLogging(t *testing.T) {
 	l, buf := newTestLogger(t, func(c *Config) { c.ConsoleQueueBytes = 1 << 20 })
 	log := l.Slog()
