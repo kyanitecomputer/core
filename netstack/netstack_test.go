@@ -285,7 +285,7 @@ func TestConfigNormalize(t *testing.T) {
 		{name: "no MAC", cfg: Config{}, wantErr: lneto.ErrInvalidConfig},
 		{name: "IPv6 static address", cfg: Config{MAC: macA, StaticAddr: netip.MustParseAddr("fe80::1")}, wantErr: lneto.ErrInvalidConfig},
 		{name: "defaults", cfg: Config{MAC: macA}, check: func(c Config) bool {
-			return c.Hostname == "kyanite" && c.MTU == 1500 && c.TCPSockets == 16 && c.UDPSockets == 8 &&
+			return c.Hostname == "kyanite" && c.MTU == 1500 && c.TCPSockets == 32 && c.UDPSockets == 8 &&
 				c.Seed != 0 && c.Backoff != nil && c.RunnerFlags == netdev.RunnerInterfacePoll &&
 				c.DHCPWait == 11*time.Second && c.DHCPRetry == 15*time.Second
 		}},
