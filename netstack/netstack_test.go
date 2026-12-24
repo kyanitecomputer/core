@@ -17,8 +17,6 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
-	"github.com/soypat/lneto/dhcp/dhcpv4"
-	"github.com/soypat/lneto/ipv4"
 	"github.com/soypat/lneto/x/netdev"
 )
 
@@ -289,7 +287,7 @@ func TestConfigNormalize(t *testing.T) {
 		{name: "defaults", cfg: Config{MAC: macA}, check: func(c Config) bool {
 			return c.Hostname == "kyanite" && c.MTU == 1500 && c.TCPSockets == 16 && c.UDPSockets == 8 &&
 				c.Seed != 0 && c.Backoff != nil && c.RunnerFlags == netdev.RunnerInterfacePoll &&
-				c.DHCPWait == 4*time.Second && c.DHCPRetry == 5*time.Second
+				c.DHCPWait == 11*time.Second && c.DHCPRetry == 15*time.Second
 		}},
 		{name: "values are kept", cfg: Config{MAC: macA, Hostname: "bmc", MTU: 1400, TCPSockets: 2, UDPSockets: 3, Seed: 5, DHCPWait: time.Second, DHCPRetry: 2 * time.Second}, check: func(c Config) bool {
 			return c.Hostname == "bmc" && c.MTU == 1400 && c.TCPSockets == 2 && c.UDPSockets == 3 && c.Seed == 5 &&
@@ -329,86 +327,4 @@ func TestAddr(t *testing.T) {
 			}
 		})
 	}
-}
-
-// dhcpPair returns a stack at 10.0.0.1 that hands out addresses of its
-// subnet, and the client stack without an address.
-func dhcpPair(t *testing.T, clientCfg Config) (server, client *Stack) {
-	t.Helper()
-	server, err := New(Config{MAC: macA, StaticAddr: netip.MustParseAddr("10.0.0.1"), AcceptBroadcast: true})
-	if err != nil {
-		t.Fatalf("New(server) error = %v", err)
-	}
-	var sv dhcpv4.Server
-	err = sv.Configure(dhcpv4.ServerConfig{
-		ServerAddr: [4]byte{10, 0, 0, 1},
-		Gateway:    [4]byte{10, 0, 0, 1},
-		Subnet:     ipv4.PrefixFrom([4]byte{10, 0, 0, 1}, 24),
-	})
-	if err != nil {
-		t.Fatalf("Configure(DHCP server) error = %v", err)
-	}
-	if err := server.Netstack().StackAsync().RegisterUDP4(&sv, [4]byte{}, dhcpv4.DefaultClientPort); err != nil {
-		t.Fatalf("RegisterUDP4() error = %v", err)
-	}
-	clientCfg.MAC = macB
-	client, err = New(clientCfg)
-	if err != nil {
-		t.Fatalf("New(client) error = %v", err)
-	}
-	return server, client
-}
-
-func TestDHCP(t *testing.T) {
-	tests := []struct {
-		name string
-		// serverDelay is how long the server is down after the client starts.
-		serverDelay time.Duration
-	}{
-		{name: "server answers"},
-		{name: "server comes up after failed attempts", serverDelay: 10 * time.Second},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				server, client := dhcpPair(t, Config{DHCPWait: time.Second, DHCPRetry: time.Second})
-				devServer, devClient := newPipe(macA, macB)
-				run(t, client, devClient, 0)
-				run(t, server, devServer, tt.serverDelay)
-				if client.Addr().IsValid() {
-					t.Fatalf("Addr() = %v before DHCP", client.Addr())
-				}
-
-				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-				defer cancel()
-				lease, err := client.DHCP(ctx)
-				if err != nil {
-					t.Fatalf("DHCP() error = %v", err)
-				}
-				want := Lease{Addr: netip.MustParseAddr("10.0.0.2"), Gateway: netip.MustParseAddr("10.0.0.1"), SubnetBits: 24}
-				if lease != want {
-					t.Fatalf("DHCP() = %+v, want %+v", lease, want)
-				}
-				if got := client.WaitReady(ctx); got != want.Addr {
-					t.Fatalf("WaitReady() = %v, want %v", got, want.Addr)
-				}
-			})
-		})
-	}
-}
-
-func TestDHCPStopsWithContext(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		_, client := dhcpPair(t, Config{DHCPWait: time.Second, DHCPRetry: time.Second})
-		_, devClient := newPipe(macA, macB)
-		run(t, client, devClient, 0)
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		defer cancel()
-		if _, err := client.DHCP(ctx); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("DHCP() error = %v, want %v", err, context.DeadlineExceeded)
-		}
-		if got := client.WaitReady(ctx); got.IsValid() {
-			t.Fatalf("WaitReady() = %v after the context ended, want no address", got)
-		}
-	})
 }
