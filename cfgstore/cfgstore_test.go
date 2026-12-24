@@ -22,7 +22,7 @@ func driverGeom() driver.Geometry {
 
 // newDevice returns a block device over an existing flash, so that a test can
 // remount the same backing store.
-func newDevice(t *testing.T, flash *ramnor.Flash) blkdev.BlockDevice {
+func newDevice(t *testing.T, flash driver.NORFlash) blkdev.BlockDevice {
 	t.Helper()
 	dev, err := blkdev.NewNOR(flash)
 	if err != nil {
