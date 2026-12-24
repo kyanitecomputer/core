@@ -33,7 +33,7 @@ import (
 const (
 	defaultHostname   = "kyanite"
 	defaultMTU        = 1500
-	defaultTCPSockets = 16
+	defaultTCPSockets = 32
 	defaultUDPSockets = 8
 	defaultBackoff    = 5 * time.Millisecond
 	// Long enough for four messages: the pauses of 1, 2 and 4 s vary by a
@@ -69,7 +69,10 @@ type Config struct {
 	StaticAddr netip.Addr
 
 	// TCPSockets and UDPSockets size the pools of sockets that listeners
-	// and dials share. Defaults 16 and 8.
+	// and dials share. A TCP socket takes about 10 KB, and a connection holds
+	// one until it is closed on both sides. While none is free, the stack
+	// refuses a new connection with a RST, so a server that limits its
+	// connections has to stay below. Defaults 32 and 8.
 	TCPSockets, UDPSockets uint16
 
 	// AcceptBroadcast makes the stack accept IPv4 broadcast frames, which a
