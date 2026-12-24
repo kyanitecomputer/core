@@ -76,6 +76,17 @@ type Config struct {
 	// without the store locked, and must not block for long. Default none.
 	Audit func(Event)
 
+	// BeginErase, if set, is called before the hash of a password is replaced
+	// in Storage or removed from it, and what it returns after that: flash may
+	// keep the old one readable, and offline a weak password can be guessed
+	// from it. It is called with the store locked and must not block or call
+	// it. Begin of a cfgstore.Eraser is made for this.
+	//
+	// The erase itself comes later, but keeps the flash busy for seconds. A
+	// change of an account that comes then waits for it with the store locked,
+	// and all logins wait with it.
+	BeginErase func() (end func())
+
 	// MaxAccounts and MaxRecord (in bytes, of an account) are the limits of
 	// the model; the defaults are DefaultMaxAccounts and DefaultMaxRecord.
 	MaxAccounts int
@@ -239,6 +250,9 @@ func (s *Store) Damaged() []string {
 func (s *Store) RemoveDamaged() (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if slices.ContainsFunc(s.damaged, isAccountKey) {
+		defer s.beginErase()()
+	}
 	for i, key := range s.damaged {
 		var err error
 		if key == PolicyKey {

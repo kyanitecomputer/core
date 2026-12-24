@@ -72,6 +72,15 @@ func (s *Store) save(a *acct) error {
 	return s.cfg.Storage.Put(accountKey(a.Name), rec)
 }
 
+// beginErase tells that a password hash is about to leave the storage, and
+// returns what to call once it did. s.mu must be held.
+func (s *Store) beginErase() (end func()) {
+	if s.cfg.BeginErase == nil {
+		return func() {}
+	}
+	return s.cfg.BeginErase()
+}
+
 // hashPassword hashes a new password in one of the slots of the logins.
 func (s *Store) hashPassword(password string) (string, error) {
 	if err := s.slots.acquire(s.cfg.HashWait); err != nil {
@@ -290,6 +299,9 @@ func (s *Store) apply(p *pending, name string, e Edit, hash string, by Actor) (b
 	if adminCount(s.accts) > 0 && adminCount(list) == 0 {
 		return Account{}, Account{}, ErrLastAdmin
 	}
+	if e.Password != nil {
+		defer s.beginErase()()
+	}
 	if e.Password != nil || len(details) > 0 {
 		if err := s.save(&n); err != nil {
 			return Account{}, Account{}, err
@@ -370,6 +382,7 @@ func (s *Store) Delete(name string, by Actor) error {
 		if adminCount(s.accts) > 0 && adminCount(with(s.accts, name, nil)) == 0 {
 			return ErrLastAdmin
 		}
+		defer s.beginErase()()
 		if err := s.cfg.Storage.Delete(accountKey(name)); err != nil {
 			return err
 		}
