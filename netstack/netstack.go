@@ -11,15 +11,18 @@
 // a switch CPU port, uses [Stack.Netstack] to move frames itself.
 //
 // Run and DHCP block until their context ends, so the caller runs each as a
-// supervised child.
+// supervised child. DHCP keeps the lease for as long as it runs.
+//
+// A connection does not notice that the address of the stack changed or went
+// away, and holds its socket until it is closed. So servers need idle timeouts.
 package netstack
 
 import (
 	"context"
 	"fmt"
-	"log/slog"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"time"
 
 	"github.com/soypat/lneto"
@@ -33,8 +36,10 @@ const (
 	defaultTCPSockets = 16
 	defaultUDPSockets = 8
 	defaultBackoff    = 5 * time.Millisecond
-	defaultDHCPWait   = 4 * time.Second
-	defaultDHCPRetry  = 5 * time.Second
+	// Long enough for four messages: the pauses of 1, 2 and 4 s vary by a
+	// quarter, and a fifth would follow after another 8 s.
+	defaultDHCPWait  = 11 * time.Second
+	defaultDHCPRetry = 15 * time.Second
 
 	tcpBufferSize      = 4096
 	tcpQueueSize       = 8
@@ -81,8 +86,10 @@ type Config struct {
 	// [netdev.RunnerInterfacePoll].
 	RunnerFlags netdev.RunnerFlags
 
-	// DHCPWait bounds each DHCP attempt, and DHCPRetry is the pause between
-	// attempts. Defaults 4 s and 5 s.
+	// DHCPWait bounds each DHCP attempt, within which a message without an
+	// answer is sent again after about 1, 2 and 4 s. DHCPRetry is the least
+	// time between the starts of two attempts to get a lease, for a server
+	// that refuses at once or gives leases that end at once. Defaults 11 s and 15 s.
 	DHCPWait, DHCPRetry time.Duration
 }
 
@@ -129,6 +136,13 @@ type Stack struct {
 	ns     xnet.Netstack
 	iface  netdev.Interface[struct{}]
 	runner netdev.Runner[struct{}]
+
+	// requesting is set while DHCP asks for a new lease.
+	requesting atomic.Bool
+	// prefix is the address of the stack, and gateway the one that packets for
+	// other networks go to, if known.
+	prefix  netip.Prefix
+	gateway netip.Addr
 }
 
 // New returns a stack configured by cfg, with ICMP echo enabled. It sends
@@ -137,7 +151,7 @@ func New(cfg Config) (*Stack, error) {
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
-	s := &Stack{cfg: cfg}
+	s := &Stack{cfg: cfg, prefix: netip.PrefixFrom(cfg.StaticAddr, 32)}
 	backoff := func() lneto.BackoffStrategy { return cfg.Backoff }
 	err := s.ns.Reset(xnet.NetstackConfig{
 		StackConfig: xnet.StackConfig{
@@ -208,37 +222,11 @@ func (s *Stack) Run(ctx context.Context, dev netdev.DevEthernet) error {
 	if err != nil {
 		return fmt.Errorf("netstack: configure runner: %w", err)
 	}
-	return s.runner.Run(ctx, &s.iface, &s.ns)
-}
-
-// Lease is the address configuration a DHCP server assigned.
-type Lease struct {
-	Addr       netip.Addr
-	Gateway    netip.Addr
-	SubnetBits int
-}
-
-// DHCP asks for an address until it gets one or ctx ends. [Stack.Run] must be
-// serving a device meanwhile.
-func (s *Stack) DHCP(ctx context.Context) (Lease, error) {
-	for {
-		attempt, cancel := context.WithTimeout(ctx, s.cfg.DHCPWait)
-		addr, gateway, bits, err := s.ns.EnableDHCP(attempt, true, netip.Addr{})
-		cancel()
-		if err == nil {
-			return Lease{Addr: addr, Gateway: gateway, SubnetBits: bits}, nil
-		}
-		slog.Warn("netstack: DHCP attempt failed", "err", err, "retry", s.cfg.DHCPRetry)
-		select {
-		case <-ctx.Done():
-			return Lease{}, ctx.Err()
-		case <-time.After(s.cfg.DHCPRetry):
-		}
-	}
+	return s.runner.Run(ctx, &s.iface, ingress{&s.ns, s})
 }
 
 // Addr returns the IPv4 address of the stack, which is the zero address
-// until DHCP assigns one.
+// until DHCP assigns one and after a lease was lost.
 func (s *Stack) Addr() netip.Addr {
 	addr := netip.AddrFrom4(s.ns.IPAddr4())
 	if addr.IsUnspecified() {
