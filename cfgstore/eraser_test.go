@@ -223,7 +223,8 @@ func TestEraserChangeMeanwhile(t *testing.T) {
 }
 
 // TestEraserWaitsForBegin: a change that begins while an erase waits for its
-// delay is not taken for done by that erase.
+// delay is not taken for done by that erase, and does not wait for the interval
+// either, as nothing was erased.
 func TestEraserWaitsForBegin(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFlaky(t)
@@ -236,9 +237,9 @@ func TestEraserWaitsForBegin(t *testing.T) {
 		time.Sleep(time.Minute)
 		set(t, st, newSecret)
 		end()
-		time.Sleep(time.Hour)
+		time.Sleep(DefaultEraseDelay + time.Second)
 		if f.has(t, oldSecret) {
-			t.Error("the old secret is still on the flash")
+			t.Error("the old secret is still on the flash after the delay")
 		}
 	})
 }
