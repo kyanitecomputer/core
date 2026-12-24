@@ -17,8 +17,8 @@ require (
 	golang.org/x/crypto v0.62.0
 	google.golang.org/protobuf v1.36.12
 	src.kyanite.computer/schema/gen/go v0.0.0-20261215205830-f073ae29b865
-	src.kyanite.computer/scree v0.0.0-20261218105012-4504f0530de9
-	src.kyanite.computer/scree/jetstream v0.0.0-20261217135111-936aa92b69e0
+	src.kyanite.computer/scree v0.0.0-20261224132923-cd876da12372
+	src.kyanite.computer/scree/jetstream v0.0.0-20261224132923-cd876da12372
 )
 
 require (
