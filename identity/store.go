@@ -83,8 +83,8 @@ type Config struct {
 	// it. Begin of a cfgstore.Eraser is made for this.
 	//
 	// The erase itself comes later, but keeps the flash busy for seconds. A
-	// change of an account that comes then waits for it with the store locked,
-	// and all logins wait with it.
+	// change of an account that comes then waits for a part of it with the store
+	// locked, and all logins wait with it.
 	BeginErase func() (end func())
 
 	// MaxAccounts and MaxRecord (in bytes, of an account) are the limits of

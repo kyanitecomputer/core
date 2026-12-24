@@ -16,9 +16,10 @@ import (
 // EraseDeleted erases from the flash what the volume of the store no longer
 // holds, in all namespaces: a removed or replaced value otherwise stays
 // readable until the journal has compacted twice. It erases the whole journal,
-// which takes seconds on NOR flash, and all access to the volume waits
-// meanwhile. After an error or a loss of power old values may be left. An
-// [Eraser] calls it at a good time, and again until it succeeded.
+// which takes seconds on NOR flash; access to the volume meanwhile waits for a
+// few erase blocks, seldom for a whole journal region. After an error
+// or a loss of power old values may be left. An [Eraser] calls it at a good
+// time, and again until it succeeded.
 func (st *Store) EraseDeleted() error { return st.s.EraseDeleted() }
 
 // Defaults of EraserConfig.
