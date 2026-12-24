@@ -151,11 +151,14 @@ func (e *Eraser) Run(ctx context.Context) error {
 			return ctx.Err()
 		case <-time.After(max(e.cfg.Delay, time.Until(next))):
 		}
-		if err := e.erase(); err != nil {
+		erased, err := e.erase()
+		if err != nil {
 			slog.Error("cfgstore: removed secrets are still on the flash, trying again", "in", e.cfg.Interval, "err", err)
 			e.signal()
 		}
-		next = time.Now().Add(e.cfg.Interval)
+		if erased {
+			next = time.Now().Add(e.cfg.Interval)
+		}
 	}
 }
 
@@ -167,29 +170,31 @@ func (e *Eraser) ready() bool {
 	return e.due && e.busy == 0
 }
 
-func (e *Eraser) erase() error {
+// erase erases unless a change is under way, and reports whether the flash
+// was asked to, also if that failed.
+func (e *Eraser) erase() (erased bool, err error) {
 	e.mu.Lock()
 	changes, ok := e.changes, e.due && e.busy == 0
 	e.mu.Unlock()
 	if !ok {
-		return nil
+		return false, nil
 	}
 	start := time.Now()
 	if err := e.mark.EraseDeleted(); err != nil {
-		return err
+		return true, err
 	}
 	slog.Info("cfgstore: removed secrets erased from the flash", "took", time.Since(start).Round(time.Millisecond))
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.changes != changes {
-		return nil // one began meanwhile, and its end wakes Run
+		return true, nil // one began meanwhile, and its end wakes Run
 	}
 	if e.marked {
 		if err := e.mark.Delete(eraserKey); err != nil {
-			return err
+			return true, err
 		}
 	}
 	e.due, e.marked = false, false
-	return nil
+	return true, nil
 }
