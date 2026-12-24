@@ -4,6 +4,7 @@
 package identity
 
 import (
+	"bytes"
 	"errors"
 	"slices"
 	"strings"
@@ -292,5 +293,86 @@ func TestMaxRecordFitsAJournalUnit(t *testing.T) {
 	}
 	if n := len(a.encode()); n > DefaultMaxRecord {
 		t.Errorf("8 RSA-2048 keys with comments take %d bytes, more than DefaultMaxRecord %d", n, DefaultMaxRecord)
+	}
+}
+
+// TestBeginErase: whatever takes a password hash out of the storage says so
+// before, and says when the hash is gone.
+func TestBeginErase(t *testing.T) {
+	stronger := func(t *testing.T, f *fixture) {
+		f.cfg.Hasher = cheap(t, 2, 64)
+		f.reopen(t)
+	}
+	for _, tt := range []struct {
+		name  string
+		setup func(*testing.T, *fixture)
+		do    func(*fixture) error
+		want  int
+	}{
+		{"password", nil, func(f *fixture) error {
+			_, _, err := f.Update("ops", Edit{Password: new(pwThird)}, Actor{})
+			return err
+		}, 1},
+		{"delete", nil, func(f *fixture) error { return f.Delete("ops", Actor{}) }, 1},
+		{"login that renews the hash", stronger, func(f *fixture) error {
+			_, err := f.Authenticate("ops", pwOther, "")
+			return err
+		}, 1},
+		{"unreadable account", func(t *testing.T, f *fixture) {
+			recs, _ := f.mem.Load()
+			rec := recs[accountKey("ops")]
+			rec[0] = recordVersion + 1
+			if err := f.mem.Put(accountKey("ops"), rec); err != nil {
+				t.Fatal(err)
+			}
+			f.reopen(t)
+		}, func(f *fixture) error {
+			_, err := f.RemoveDamaged()
+			return err
+		}, 1},
+		{"login", nil, func(f *fixture) error {
+			_, err := f.Authenticate("ops", pwOther, "")
+			return err
+		}, 0},
+		{"role", nil, func(f *fixture) error {
+			_, _, err := f.Update("ops", Edit{Role: new(ReadOnly)}, Actor{})
+			return err
+		}, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var f *fixture
+			var hash string
+			stored := func() bool {
+				recs, _ := f.mem.Load()
+				return bytes.Contains(recs[accountKey("ops")], []byte(hash))
+			}
+			begun, ended := 0, 0
+			f = open(t, func(c *Config) {
+				c.BeginErase = func() func() {
+					begun++
+					if !stored() {
+						t.Error("the hash was gone before BeginErase")
+					}
+					return func() {
+						ended++
+						if stored() {
+							t.Error("the hash is still stored at the end")
+						}
+					}
+				}
+			})
+			f.admin(t)
+			f.create(t, "ops", pwOther, Operator)
+			hash = f.accts["ops"].hash
+			if tt.setup != nil {
+				tt.setup(t, f)
+			}
+			if err := tt.do(f); err != nil {
+				t.Fatal(err)
+			}
+			if begun != tt.want || ended != tt.want {
+				t.Errorf("BeginErase was called %d times and ended %d times, want %d", begun, ended, tt.want)
+			}
+		})
 	}
 }

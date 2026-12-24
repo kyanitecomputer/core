@@ -164,6 +164,7 @@ func (s *Store) rehashCooldown() time.Time {
 func (s *Store) rehashed(cur *acct, hash string) *acct {
 	n := *cur
 	n.hash = hash
+	defer s.beginErase()()
 	if err := s.save(&n); err != nil {
 		s.rehashAfter = s.cfg.Now().Add(rehashCooldown)
 		return cur
