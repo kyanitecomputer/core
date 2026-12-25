@@ -17,7 +17,8 @@ var (
 	// names exist.
 	ErrInvalidLogin = errors.New("identity: invalid user name or password")
 	// ErrThrottled is the error of a login refused because of earlier
-	// failures; the error is a *ThrottledError that tells when to retry.
+	// failures, or of too many changes of the own password; the error is a
+	// *ThrottledError that tells when to retry.
 	ErrThrottled = errors.New("identity: too many failed logins, retry later")
 	// ErrBusy is the error of a login or a change of a password that waited
 	// too long for a slot to hash it, as too many arrived at once.
@@ -53,15 +54,22 @@ var (
 )
 
 // ThrottledError is the error of a login refused without being checked, as
-// failed ones came before from that user name or address.
+// failed ones came before from that user name or address, or of an account that
+// changed its own password too often.
 type ThrottledError struct {
 	// RetryAfter is how long to wait before the next try can be checked.
 	RetryAfter time.Duration
+
+	changes bool // of its own password
 }
 
 // Error implements error.
 func (e *ThrottledError) Error() string {
-	return fmt.Sprintf("%v (in %d s)", ErrThrottled, int64((e.RetryAfter+time.Second-1)/time.Second))
+	what := ErrThrottled.Error()
+	if e.changes {
+		what = "identity: the account changed its password too often, retry later"
+	}
+	return fmt.Sprintf("%s (in %d s)", what, int64((e.RetryAfter+time.Second-1)/time.Second))
 }
 
 // Is reports that a ThrottledError is ErrThrottled.

@@ -177,11 +177,23 @@ type Store struct {
 	throttle *throttle
 	lockedAt map[string]time.Time // when failed logins last locked an account
 	fake     string               // the hash checked for unknown names
+	// ownChanges is until when the changes of its own password use up the
+	// OwnChangeBurst of an account.
+	ownChanges map[string]time.Time
 	// rehashAfter is when a login may try to save a new hash again after
 	// saving one failed.
 	rehashAfter time.Time
 	subs        []*func(Change) // replaced, never changed
 }
+
+// An account may change its own password OwnChangeBurst times at once and then
+// every OwnChangeInterval, as each time writes to the flash. The change that
+// Account.MustChange asks for is always possible and does not count, nor does
+// one by another Administrator or the console.
+const (
+	OwnChangeBurst    = 4
+	OwnChangeInterval = 15 * time.Minute
+)
 
 // rehashCooldown is how long logins do not save a new hash after saving one
 // failed: each try costs a hash and a write.
@@ -202,6 +214,8 @@ func New(cfg Config) (*Store, error) {
 		policy:   DefaultPolicy(),
 		throttle: newThrottle(cfg),
 		lockedAt: map[string]time.Time{},
+
+		ownChanges: map[string]time.Time{},
 	}
 	recs, err := cfg.Storage.Load()
 	if err != nil {
