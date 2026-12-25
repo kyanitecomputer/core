@@ -15,7 +15,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -318,18 +317,5 @@ func TestSetCertificateValidates(t *testing.T) {
 	}
 	if string(store[keyTLSCert]) != string(certPEM) {
 		t.Fatal("uploaded cert not stored")
-	}
-}
-
-func TestRedirectHandler(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "http://bmc.local:80/nodes?x=1", nil)
-	rec := httptest.NewRecorder()
-	RedirectHandler().ServeHTTP(rec, req)
-	resp := rec.Result()
-	if resp.StatusCode != http.StatusMovedPermanently {
-		t.Fatalf("status = %d", resp.StatusCode)
-	}
-	if loc := resp.Header.Get("Location"); loc != "https://bmc.local/nodes?x=1" {
-		t.Fatalf("Location = %q", loc)
 	}
 }

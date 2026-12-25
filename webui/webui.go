@@ -118,14 +118,15 @@ func Handler(auth schemav1connect.AuthServiceHandler, assets fs.FS) http.Handler
 }
 
 // NewHandler serves server over the Connect protocol under /api/connect and the
-// facet SPA (when assets is non-nil) for everything else; unmatched paths 404
-// without assets. Build server with [rpc.NewServer]; the same server can be
+// facet SPA (when assets is non-nil) for everything outside /api/; unmatched
+// paths 404 without assets. Build server with [rpc.NewServer]; the same server can be
 // served on other transports at the same time.
 func NewHandler(server *connect.Server, assets fs.FS) http.Handler {
 	mux := http.NewServeMux()
 	mountRPC(mux, connectBase, server)
 	if assets != nil {
 		mux.Handle("/", SPAHandler(assets))
+		mux.HandleFunc("/api/", http.NotFound)
 	}
 	return mux
 }

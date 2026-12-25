@@ -57,6 +57,12 @@ func TestHTTPMounting(t *testing.T) {
 			want:    http.StatusMethodNotAllowed, // the POST falls through to the SPA handler
 		},
 		{
+			name:    "an unknown procedure is not a page",
+			handler: func() http.Handler { return webui.Handler(webui.NewAuthHandler(adminChecker), assets) },
+			path:    "/api/connect/schema.v1.NodeService/Gone",
+			want:    http.StatusNotFound,
+		},
+		{
 			name:    "Handler without auth mounts nothing",
 			handler: func() http.Handler { return webui.Handler(nil, nil) },
 			path:    "/api/connect/schema.v1.AuthService/Login",

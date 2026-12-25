@@ -166,16 +166,3 @@ func serveTLS(ctx context.Context, ln net.Listener, h http.Handler, cfg *tls.Con
 	}
 	return nil
 }
-
-// RedirectHandler returns a handler that permanently redirects every request to
-// the same host/path over https. Serve it on :80 with [ListenAndServe] while TLS
-// terminates on :443.
-func RedirectHandler() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		host := r.Host
-		if h, _, err := net.SplitHostPort(host); err == nil {
-			host = h
-		}
-		http.Redirect(w, r, "https://"+host+r.URL.RequestURI(), http.StatusMovedPermanently)
-	})
-}
