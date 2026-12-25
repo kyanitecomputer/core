@@ -18,9 +18,11 @@ const (
 	// maxNeighbors is above the number of sockets, so that connected hosts fit.
 	maxNeighbors = 64
 
-	// maxHeld frames wait for an ARP answer, each for holdTime.
-	maxHeld  = 8
-	holdTime = time.Second
+	// maxHeld frames wait for an ARP answer, each for holdTime, and maxHeldPerHost
+	// of them for the same host, so that a silent one leaves room for others.
+	maxHeld        = 8
+	maxHeldPerHost = 2
+	holdTime       = time.Second
 
 	ethLen  = 14
 	minIP   = 20
@@ -67,8 +69,10 @@ type heldFrame struct {
 func (n *neighbors) setPrefix(prefix netip.Prefix) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if prefix.Addr() != n.prefix.Addr() {
+		n.held = nil // They have the old address.
+	}
 	n.prefix = prefix
-	n.held = nil // They have the old address.
 }
 
 func (n *neighbors) setGateway(addr netip.Addr, mac [6]byte) {
@@ -88,17 +92,24 @@ func (n *neighbors) onLink(addr netip.Addr) bool {
 	return !n.gateway.IsValid() && isHost(addr, 32)
 }
 
-// learn takes the sender of a frame that was meant for the stack.
+// learn takes the sender of a frame that was meant for the stack. As with ARP
+// anywhere, a host on the link can claim the address of another.
 func (n *neighbors) learn(frame []byte) {
 	if len(frame) < ethLen+arpLen {
 		return
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if dst := [6]byte(frame); dst != n.mac && dst != ethernet.BroadcastAddr() {
+		return
+	}
 	mac := [6]byte(frame[6:])
 	var from, to netip.Addr
 	switch ethernet.Type(binary.BigEndian.Uint16(frame[12:])) {
 	case ethernet.TypeIPv4:
+		if !validHeader(frame[ethLen:]) {
+			return
+		}
 		from, to = netip.AddrFrom4([4]byte(frame[26:])), netip.AddrFrom4([4]byte(frame[30:]))
 	case ethernet.TypeARP:
 		mac = [6]byte(frame[22:])
@@ -106,7 +117,7 @@ func (n *neighbors) learn(frame []byte) {
 	default:
 		return
 	}
-	if mac[0]&1 != 0 || !n.onLink(from) || to != n.prefix.Addr() {
+	if mac[0]&1 != 0 || mac == [6]byte{} || !n.onLink(from) || to != n.prefix.Addr() {
 		return
 	}
 	n.clock++
@@ -133,8 +144,8 @@ func (n *neighbors) find(addr netip.Addr) *neighbor {
 
 // direct sets the destination of an outgoing frame of size bytes if it is for a
 // host on the link, or keeps it and makes an ARP request of it. It returns the
-// size of what to send. Broadcasts, multicasts and what goes through the gateway
-// stay as they are.
+// size of what to send. Multicasts and what goes through the gateway stay as they
+// are.
 func (n *neighbors) direct(frame []byte, size int) int {
 	if size < ethLen+minIP || ethernet.Type(binary.BigEndian.Uint16(frame[12:])) != ethernet.TypeIPv4 {
 		return size
@@ -142,6 +153,11 @@ func (n *neighbors) direct(frame []byte, size int) int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	to := netip.AddrFrom4([4]byte(frame[30:]))
+	if n.prefix.Contains(to) && !isHost(to, n.prefix.Bits()) { // The broadcast address of the subnet.
+		broadcast := ethernet.BroadcastAddr()
+		copy(frame, broadcast[:])
+		return size
+	}
 	if !n.onLink(to) || toDHCPClient(frame[:size]) {
 		return size
 	}
@@ -151,7 +167,13 @@ func (n *neighbors) direct(frame []byte, size int) int {
 	}
 	mac := [6]byte(frame)
 	resolved := mac != ethernet.BroadcastAddr() && (!n.gateway.IsValid() || to == n.gateway || mac != n.gatewayMAC)
-	if resolved || len(n.held) == maxHeld || len(frame) < minSize {
+	waiting := 0
+	for _, held := range n.held {
+		if held.to == to {
+			waiting++
+		}
+	}
+	if resolved || len(n.held) == maxHeld || waiting == maxHeldPerHost || len(frame) < minSize {
 		return size
 	}
 	n.held = append(n.held, heldFrame{to: to, since: time.Now(), frame: slices.Clone(frame[:size])})
@@ -190,6 +212,20 @@ func (n *neighbors) release(frame []byte) int {
 		return size
 	}
 	return 0
+}
+
+// validHeader reports whether ip starts with an IPv4 header with a correct
+// checksum.
+func validHeader(ip []byte) bool {
+	size := int(ip[0]&0xf) * 4
+	if ip[0]>>4 != 4 || size < minIP || len(ip) < size {
+		return false
+	}
+	var sum uint32
+	for i := 0; i < size; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(ip[i:]))
+	}
+	return sum>>16+sum&0xffff == 0xffff
 }
 
 // toDHCPClient reports whether an IPv4 frame is the reply of a DHCP server. The

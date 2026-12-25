@@ -232,7 +232,8 @@ func TestPipeDropsBroadcastTCP(t *testing.T) {
 	}
 }
 
-// TestNeighborsKeep checks the frames that must stay as lneto addressed them.
+// TestNeighborsKeep checks the frames that must stay as lneto addressed them, and
+// that a broadcast in the subnet does not go to the gateway.
 func TestNeighborsKeep(t *testing.T) {
 	unknown, gateway := [6]byte{2, 0, 0, 0, 0, 7}, [6]byte{2, 0, 0, 0, 0, 8}
 	tests := []struct {
@@ -242,10 +243,11 @@ func TestNeighborsKeep(t *testing.T) {
 		dst     string
 		port    uint16
 		mac     [6]byte
+		want    [6]byte // default mac
 	}{
 		{name: "limited broadcast", prefix: "10.0.0.2/24", dst: "255.255.255.255", mac: ethernet.BroadcastAddr()},
 		{name: "subnet broadcast", prefix: "10.0.0.2/24", dst: "10.0.0.255", mac: ethernet.BroadcastAddr()},
-		{name: "subnet broadcast with a gateway", prefix: "10.0.0.2/24", gateway: "10.0.0.1", dst: "10.0.0.255", mac: gateway},
+		{name: "subnet broadcast with a gateway", prefix: "10.0.0.2/24", gateway: "10.0.0.1", dst: "10.0.0.255", mac: gateway, want: ethernet.BroadcastAddr()},
 		{name: "multicast", prefix: "10.0.0.2/24", dst: "224.0.0.251", mac: [6]byte{1, 0, 0x5e, 0, 0, 0xfb}},
 		{name: "DHCP client without an address", dst: "10.0.0.1", mac: ethernet.BroadcastAddr()},
 		{name: "reply of a DHCP server", prefix: "10.0.0.2/24", dst: "10.0.0.9", port: 68, mac: ethernet.BroadcastAddr()},
@@ -266,6 +268,9 @@ func TestNeighborsKeep(t *testing.T) {
 			copy(frame, tt.mac[:])
 			binary.BigEndian.PutUint16(frame[36:], tt.port)
 			want := slices.Clone(frame)
+			if tt.want != [6]byte{} {
+				copy(want, tt.want[:])
+			}
 			if got := n.direct(frame, len(frame)); got != len(want) || !bytes.Equal(frame, want) || len(n.held) != 0 {
 				t.Errorf("frame changed to %d bytes %x, want %x", got, frame, want)
 			}
@@ -273,24 +278,32 @@ func TestNeighborsKeep(t *testing.T) {
 	}
 }
 
-// TestNeighborsWithoutAnswer checks that a frame for a silent host goes out in
-// the end, and that no more than maxHeld of them wait.
+// frameTo returns what n makes of a frame for host i of the subnet of static.
+func frameTo(n *neighbors, i byte) []byte {
+	frame := udpFrame(make([]byte, 100), static.Addr().As4(), [4]byte{192, 168, 0, i})
+	copy(frame, bytes.Repeat([]byte{0xff}, 6))
+	frame[37] = 9
+	return frame[:n.direct(frame, len(frame))]
+}
+
+// TestNeighborsWithoutAnswer checks that the frames for silent hosts go out in
+// the end, and that a silent host leaves room for the frames of others.
 func TestNeighborsWithoutAnswer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := neighbors{mac: macA}
 		n.setPrefix(static)
-		out := func() []byte {
-			frame := udpFrame(make([]byte, 100), static.Addr().As4(), [4]byte{192, 168, 0, 9})
-			copy(frame, bytes.Repeat([]byte{0xff}, 6))
-			frame[37] = 9
-			return frame[:n.direct(frame, len(frame))]
-		}
-		for range maxHeld {
-			if got := out(); len(got) != minSize || got[13] != 6 || [4]byte(got[38:]) != [4]byte{192, 168, 0, 9} {
-				t.Fatalf("got %x, want an ARP request", got)
+		for i := range byte(maxHeld) {
+			host := 10 + i/maxHeldPerHost
+			if got := frameTo(&n, host); len(got) != minSize || got[13] != 6 || [4]byte(got[38:]) != [4]byte{192, 168, 0, host} {
+				t.Fatalf("got %x, want an ARP request for host %d", got, host)
+			}
+			if i%maxHeldPerHost == maxHeldPerHost-1 {
+				if got := frameTo(&n, host); len(got) != 100 {
+					t.Errorf("got %x with %d frames held for the host, want the frame", got, maxHeldPerHost)
+				}
 			}
 		}
-		if got := out(); len(got) != 100 {
+		if got := frameTo(&n, 99); len(got) != 100 {
 			t.Errorf("got %x with %d frames held, want the frame", got, maxHeld)
 		}
 		buf := make([]byte, 1514)
@@ -307,4 +320,78 @@ func TestNeighborsWithoutAnswer(t *testing.T) {
 			t.Errorf("released %d bytes more", got)
 		}
 	})
+}
+
+// TestNeighborsNewPrefix checks that a renewed lease keeps the frames that wait,
+// and that a new address drops them.
+func TestNeighborsNewPrefix(t *testing.T) {
+	n := neighbors{mac: macA}
+	n.setPrefix(static)
+	frameTo(&n, 9)
+	n.setPrefix(static)
+	n.setPrefix(netip.PrefixFrom(static.Addr(), 25))
+	if len(n.held) != 1 {
+		t.Errorf("%d frames wait after a renewal, want 1", len(n.held))
+	}
+	n.setPrefix(netip.MustParsePrefix("192.168.0.3/24"))
+	if len(n.held) != 0 {
+		t.Errorf("%d frames wait with the old address", len(n.held))
+	}
+}
+
+func TestNeighborsLearn(t *testing.T) {
+	host := [6]byte{2, 0, 0, 0, 0, 9}
+	from := [4]byte{192, 168, 0, 9}
+	ip := func() []byte {
+		b := udpFrame(make([]byte, 100), from, static.Addr().As4())
+		copy(b[6:], host[:])
+		return b
+	}
+	arp := func() []byte {
+		b := make([]byte, 60)
+		n := neighbors{mac: host, prefix: netip.PrefixFrom(netip.AddrFrom4(from), 24)}
+		n.ask(b, static.Addr())
+		return b
+	}
+	tests := []struct {
+		name  string
+		frame []byte
+		at    int // changes the bytes from here on
+		to    []byte
+		want  bool
+	}{
+		{name: "IP", frame: ip(), want: true},
+		{name: "IP in a broadcast frame", frame: ip(), to: bytes.Repeat([]byte{0xff}, 6), want: true},
+		{name: "IP in a frame for another host", frame: ip(), to: macB[:]},
+		{name: "wrong checksum", frame: ip(), at: 24, to: []byte{1, 2}},
+		{name: "header longer than the frame", frame: ip()[:42], at: 14, to: []byte{0x4f}},
+		{name: "IP from no hardware address", frame: ip(), at: 6, to: make([]byte, 6)},
+		{name: "IP from a multicast hardware address", frame: ip(), at: 6, to: []byte{1}},
+		{name: "ARP", frame: arp(), want: true},
+		{name: "ARP in a frame for another host", frame: arp(), to: macB[:]},
+		{name: "ARP from no hardware address", frame: arp(), at: 22, to: make([]byte, 6)},
+		{name: "ARP for another host", frame: arp(), at: 38, to: []byte{192, 168, 0, 7}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			n := neighbors{mac: macA}
+			n.setPrefix(static)
+			copy(tt.frame[tt.at:], tt.to)
+			n.learn(tt.frame)
+			h := n.find(netip.AddrFrom4(from))
+			if (h != nil) != tt.want || h != nil && h.mac != host {
+				t.Errorf("learned %+v, want %v", h, tt.want)
+			}
+		})
+	}
+}
+
+// BenchmarkLearn has a table that is full of other hosts.
+func BenchmarkLearn(b *testing.B) {
+	n := neighbors{mac: macA}
+	n.setPrefix(static)
+	frame := udpFrame(make([]byte, 100), [4]byte{192, 168, 0, 9}, static.Addr().As4())
+	for b.Loop() {
+		n.learn(frame)
+	}
 }
