@@ -4,14 +4,17 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"io"
+	"net"
 	"net/http"
-	"sync"
 	"time"
 
 	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"src.kyanite.computer/core/identity"
+	"src.kyanite.computer/core/session"
 	v1 "src.kyanite.computer/schema/gen/go/schema/v1"
 	"src.kyanite.computer/schema/gen/go/schema/v1/schemav1connect"
 )
@@ -29,12 +32,20 @@ const accessTokenTTL = time.Hour
 // owns only session/cookie mechanics, not the credential source.
 type CredentialChecker func(username, password string) (role v1.UserRole, ok bool)
 
+// Authenticator checks a password for a login from the address source, as the
+// Authenticate method of an identity.Store does, and fails with its errors.
+type Authenticator func(username, password, source string) (identity.Account, error)
+
 // AuthHandler is a minimal same-origin implementation of schema.v1.AuthService:
 // password Login returns a short-lived access token in the body and sets an
 // HttpOnly refresh cookie; GetCurrentUser re-mints the access token from the
 // cookie (boot/reload survival); Logout clears it. Unimplemented RPCs
 // (WebAuthn, OIDC, ChangePassword, …) return CodeUnimplemented via the embedded
 // base.
+//
+// The cookie is the token of a session of the kind [session.Web], with the
+// limits and timeouts of its table. A login ends the session of the cookie
+// that came with it.
 //
 // This is a pre-callout placeholder: the access token is an opaque random
 // string that is not yet validated by the NATS auth-callout. Binding the token
@@ -43,29 +54,41 @@ type CredentialChecker func(username, password string) (role v1.UserRole, ok boo
 type AuthHandler struct {
 	schemav1connect.UnimplementedAuthServiceHandler
 
-	check   CredentialChecker
-	entropy io.Reader // session and token randomness; crypto/rand in production
-
-	mu       sync.Mutex
-	sessions map[string]session // cookie id → session
+	login    Authenticator
+	sessions *session.Table
+	entropy  io.Reader // access token randomness; crypto/rand in production
 }
 
-type session struct {
-	username string
-	role     v1.UserRole
-}
-
-// NewAuthHandler builds an AuthHandler validating credentials with check.
+// NewAuthHandler builds an AuthHandler validating credentials with check, with
+// a session table of its own, whose sessions last 12 h whether used or not.
 func NewAuthHandler(check CredentialChecker) *AuthHandler {
-	return &AuthHandler{check: check, entropy: rand.Reader, sessions: make(map[string]session)}
+	accounts := &checkedAccounts{check: check}
+	table, err := session.New(session.Config{Accounts: accounts})
+	if err != nil {
+		panic(err) // the defaults are valid
+	}
+	return NewSessionAuthHandler(accounts.login, table)
 }
 
-func (a *AuthHandler) randomID() (string, error) {
+// NewSessionAuthHandler builds an AuthHandler that checks passwords with login
+// and keeps its sessions in table, which other surfaces may share.
+func NewSessionAuthHandler(login Authenticator, table *session.Table) *AuthHandler {
+	return &AuthHandler{login: login, sessions: table, entropy: rand.Reader}
+}
+
+// accessToken returns a new access token.
+func (a *AuthHandler) accessToken() (string, error) {
 	var b [32]byte
 	if _, err := io.ReadFull(a.entropy, b[:]); err != nil {
-		return "", err
+		return "", connect.NewError(connect.CodeInternal, "could not generate token").WithCause(err)
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+// expiry returns when an access token made now for s expires, which is no
+// later than s does.
+func expiry(s session.Session) *timestamppb.Timestamp {
+	return timestamppb.New(time.Now().Add(min(accessTokenTTL, s.Left)))
 }
 
 // callInfo returns the server-side call metadata (request headers, response
@@ -78,34 +101,44 @@ func callInfo(ctx context.Context) (*connect.CallInfo, error) {
 	return info, nil
 }
 
-// errRandom is the client-visible form of an entropy-source failure: a generic
-// message, with the cause kept for server-side errors.Is/As and never sent.
-func errRandom(err error) *connect.Error {
-	return connect.NewError(connect.CodeInternal, "could not generate token").WithCause(err)
+// loginError is the client-visible form of a failed login. It does not tell
+// which usernames exist.
+func loginError(err error) *connect.Error {
+	switch {
+	case errors.Is(err, identity.ErrInvalidLogin), errors.Is(err, identity.ErrSuperseded):
+		return connect.NewError(connect.CodeUnauthenticated, "invalid credentials")
+	case errors.Is(err, identity.ErrThrottled):
+		return connect.NewError(connect.CodeResourceExhausted, "too many failed logins, retry later")
+	case errors.Is(err, identity.ErrBusy):
+		return connect.NewError(connect.CodeUnavailable, "too many logins at once, retry later")
+	}
+	return connect.NewError(connect.CodeInternal, "could not check the credentials").WithCause(err)
 }
 
-// Login validates credentials, creates a server-side session, sets the HttpOnly
-// refresh cookie, and returns a fresh access token.
+// Login validates credentials, creates a server-side session in place of the one
+// of the request's cookie, sets the HttpOnly refresh cookie, and returns a fresh
+// access token. A failed login leaves the old session open.
 func (a *AuthHandler) Login(ctx context.Context, req *v1.LoginRequest) (*v1.LoginResponse, error) {
 	info, err := callInfo(ctx)
 	if err != nil {
 		return nil, err
 	}
-	role, ok := a.check(req.GetUsername(), req.GetPassword())
-	if !ok {
-		return nil, connect.NewError(connect.CodeUnauthenticated, "invalid credentials")
+	source := info.PeerAddr
+	if host, _, err := net.SplitHostPort(source); err == nil {
+		source = host
 	}
-	id, err := a.randomID()
+	acc, err := a.login(req.GetUsername(), req.GetPassword(), source)
 	if err != nil {
-		return nil, errRandom(err)
+		return nil, loginError(err)
 	}
-	a.mu.Lock()
-	a.sessions[id] = session{username: req.GetUsername(), role: role}
-	a.mu.Unlock()
-
-	tok, err := a.randomID()
+	tok, err := a.accessToken()
 	if err != nil {
-		return nil, errRandom(err)
+		return nil, err
+	}
+	old, _ := cookieID(info.RequestHeader())
+	s, id, err := a.sessions.Open(session.Login{Account: acc, Kind: session.Web, Source: source, Replaces: old})
+	if err != nil {
+		return nil, loginError(err)
 	}
 	setCookie(info.ResponseHeader(), (&http.Cookie{
 		Name:     sessionCookie,
@@ -116,10 +149,11 @@ func (a *AuthHandler) Login(ctx context.Context, req *v1.LoginRequest) (*v1.Logi
 		SameSite: http.SameSiteStrictMode,
 	}).String())
 	return &v1.LoginResponse{
-		AccessToken: tok,
-		ExpiresAt:   timestamppb.New(time.Now().Add(accessTokenTTL)),
-		Username:    req.GetUsername(),
-		Role:        role,
+		AccessToken:        tok,
+		ExpiresAt:          expiry(s),
+		Username:           acc.Name,
+		Role:               userRole(acc.Role),
+		MustChangePassword: acc.MustChange,
 	}, nil
 }
 
@@ -130,19 +164,20 @@ func (a *AuthHandler) GetCurrentUser(ctx context.Context, _ *v1.GetCurrentUserRe
 	if err != nil {
 		return nil, err
 	}
-	s, ok := a.lookup(info.RequestHeader())
+	id, _ := cookieID(info.RequestHeader())
+	s, acc, ok := a.sessions.Authenticate(id, session.Web)
 	if !ok {
 		return nil, connect.NewError(connect.CodeUnauthenticated, "no session")
 	}
-	tok, err := a.randomID()
+	tok, err := a.accessToken()
 	if err != nil {
-		return nil, errRandom(err)
+		return nil, err
 	}
 	return &v1.GetCurrentUserResponse{
-		Username:    s.username,
-		Role:        s.role,
+		Username:    acc.Name,
+		Role:        userRole(acc.Role),
 		AccessToken: tok,
-		ExpiresAt:   timestamppb.New(time.Now().Add(accessTokenTTL)),
+		ExpiresAt:   expiry(s),
 	}, nil
 }
 
@@ -153,9 +188,7 @@ func (a *AuthHandler) Logout(ctx context.Context, _ *v1.LogoutRequest) (*v1.Logo
 		return nil, err
 	}
 	if id, ok := cookieID(info.RequestHeader()); ok {
-		a.mu.Lock()
-		delete(a.sessions, id)
-		a.mu.Unlock()
+		a.sessions.EndToken(id, session.Web)
 	}
 	setCookie(info.ResponseHeader(), (&http.Cookie{
 		Name:     sessionCookie,
@@ -167,17 +200,6 @@ func (a *AuthHandler) Logout(ctx context.Context, _ *v1.LogoutRequest) (*v1.Logo
 		MaxAge:   -1,
 	}).String())
 	return &v1.LogoutResponse{}, nil
-}
-
-func (a *AuthHandler) lookup(h *connect.Header) (session, bool) {
-	id, ok := cookieID(h)
-	if !ok {
-		return session{}, false
-	}
-	a.mu.Lock()
-	s, ok := a.sessions[id]
-	a.mu.Unlock()
-	return s, ok
 }
 
 // cookieID extracts the refresh-cookie value from request headers.
