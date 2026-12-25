@@ -48,6 +48,7 @@ go get src.kyanite.computer/core
 | `sshd` | Shared SSH management server |
 | `rpc` | The node's transport-agnostic ConnectRPC server: service registrars, interceptor chain, call timeout cap |
 | `webui` | ConnectRPC management UI mux, HTTPS serving, SPA hosting |
+| `webui/static` | Files of the SPA and the redirect to HTTPS, without ConnectRPC and protobuf |
 
 ## Architecture
 
