@@ -235,7 +235,8 @@ type Edit struct {
 // While MustChange is set, only another password ends it for the account
 // itself, whatever its role: the one it has fails with ErrInvalid, as who set
 // it would keep access, and clearing the flag alone with ErrForbidden. No
-// other change compares the passwords.
+// other change compares the passwords. An account that changes its own password
+// more often than OwnChangeBurst allows gets a *ThrottledError.
 func (s *Store) Update(name string, e Edit, by Actor) (before, after Account, err error) {
 	if e.Role != nil && !e.Role.Valid() {
 		return Account{}, Account{}, invalidf("the role must be Administrator, Operator or ReadOnly")
@@ -287,12 +288,27 @@ func (s *Store) canUpdate(name string, e Edit, by Actor, own bool) error {
 		return notFound(name)
 	}
 	if e.Password != nil {
-		return s.policy.CheckPassword(name, *e.Password)
+		if err := s.policy.CheckPassword(name, *e.Password); err != nil {
+			return err
+		}
+		if s.countsAsOwn(name, by) {
+			full := s.ownChanges[name].Add(-(OwnChangeBurst - 1) * OwnChangeInterval)
+			if wait := full.Sub(s.cfg.Now()); wait > 0 {
+				return &ThrottledError{RetryAfter: wait, changes: true}
+			}
+		}
+		return nil
 	}
 	if e.MustChange != nil && !*e.MustChange && s.owesChange(name, by) {
 		return fmt.Errorf("%w: the password must be changed", ErrForbidden)
 	}
 	return nil
+}
+
+// countsAsOwn reports whether a new password of the account named name that by
+// sets counts for OwnChangeBurst. s.mu must be held.
+func (s *Store) countsAsOwn(name string, by Actor) bool {
+	return by.Name == name && !s.owesChange(name, by)
 }
 
 // owesChange reports whether by is the account named name and must change its
@@ -349,6 +365,13 @@ func (s *Store) apply(p *pending, name string, e Edit, hash string, by Actor) (b
 	if e.Password != nil || len(details) > 0 {
 		if err := s.save(&n); err != nil {
 			return Account{}, Account{}, err
+		}
+		if e.Password != nil && s.countsAsOwn(name, by) {
+			from := s.cfg.Now()
+			if t := s.ownChanges[name]; t.After(from) {
+				from = t
+			}
+			s.ownChanges[name] = from.Add(OwnChangeInterval)
 		}
 		s.accts[name] = &n
 		if n.Gen != old.Gen {
@@ -433,6 +456,7 @@ func (s *Store) Delete(name string, by Actor) error {
 		}
 		delete(s.accts, name)
 		delete(s.lockedAt, name)
+		delete(s.ownChanges, name)
 		s.throttle.forget(name)
 		s.throttle.forgetKnown(name, "", s.cfg.Now())
 		s.event(&p, EventAccountDeleted, by, name, "")
