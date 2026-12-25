@@ -3,7 +3,7 @@ module src.kyanite.computer/core/internal/proptest
 go 1.27
 
 require (
-	hegel.dev/go/hegel v0.11.1
+	hegel.dev/go/hegel v0.11.3
 	src.kyanite.computer/core v0.0.0
 )
 
