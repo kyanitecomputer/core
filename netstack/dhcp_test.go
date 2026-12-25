@@ -1005,7 +1005,7 @@ func TestIngressRewritesOnlyWhileRequesting(t *testing.T) {
 		rewrites := func() bool {
 			other := [4]byte{10, 0, 0, 77}
 			frame := udpFrame(make([]byte, 342), [4]byte{10, 0, 0, 1}, other)
-			_ = frames{client.Netstack(), client}.IngressPackets([][]byte{frame}, 0)
+			_ = client.Frames().IngressPackets([][]byte{frame}, 0)
 			return [4]byte(frame[30:34]) != other
 		}
 		if rewrites() {

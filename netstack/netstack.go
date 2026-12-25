@@ -8,7 +8,7 @@
 // and gives that to [Stack.Run]. On GOOS=tamago it assigns [Stack.Socket] to
 // net.SocketFunc, which makes net.Listen, net.Dial, net.ListenPacket and
 // net.DialUDP work over the device. A target with its own frame path, such as
-// a switch CPU port, uses [Stack.Netstack] to move frames itself.
+// a switch CPU port, uses [Stack.Frames] to move frames itself.
 //
 // Run and DHCP block until their context ends, so the caller runs each as a
 // supervised child. DHCP keeps the lease for as long as it runs.
@@ -213,9 +213,15 @@ func staticAddr4(addr netip.Addr) [4]byte {
 	return addr.As4()
 }
 
-// Netstack returns the underlying stack, for a target that moves frames
-// without [Stack.Run]. It then has to see to it that frames for hosts on the
-// link go to their hardware addresses.
+// Frames returns the side of the stack that takes and gives Ethernet frames, for
+// a target that moves them without [Stack.Run].
+func (s *Stack) Frames() netdev.Stack {
+	return frames{&s.ns, s}
+}
+
+// Netstack returns the underlying stack, for what this package does not offer.
+// Frames go through [Stack.Frames] instead, which sends those for hosts on the
+// link to their hardware addresses.
 func (s *Stack) Netstack() *xnet.Netstack {
 	return &s.ns
 }
@@ -236,7 +242,7 @@ func (s *Stack) Run(ctx context.Context, dev netdev.DevEthernet) error {
 	if err != nil {
 		return fmt.Errorf("netstack: configure runner: %w", err)
 	}
-	return s.runner.Run(ctx, &s.iface, frames{&s.ns, s})
+	return s.runner.Run(ctx, &s.iface, s.Frames())
 }
 
 // Addr returns the IPv4 address of the stack, which is the zero address
