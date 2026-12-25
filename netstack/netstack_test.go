@@ -75,7 +75,8 @@ var (
 func run(t *testing.T, s *Stack, dev netdev.DevEthernet, delay time.Duration) {
 	t.Helper()
 	done := make(chan error, 1)
-	ctx, cancel := context.WithCancel(t.Context())
+	// Past the end of t.Context, for the cleanups that still use the network.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
 	go func() {
 		time.Sleep(delay)
 		done <- s.Run(ctx, dev)
