@@ -46,6 +46,13 @@
 //     "ssh.authorized_keys".  Each line is one key. The accepted algorithms
 //     are [Config.PublicKeyAlgorithms].
 //
+// # Limits
+//
+// A client has to log in within [Config.LoginTimeout], and one that is logged in
+// has to answer keepalive@openssh.com. [Config.MaxConns] and [Config.MaxLogins]
+// bound the connections, so that clients without a password cannot take every
+// socket of the device.
+//
 // # Architecture
 //
 // ListenAndServe accepts TCP connections through Go's net package, then hands
@@ -69,6 +76,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"time"
 
 	gossh "golang.org/x/crypto/ssh"
 
@@ -102,6 +110,12 @@ type Server struct {
 	cfgs    []*gossh.ServerConfig
 	dial    *cryptopolicy.Dial
 	shellFn ShellFunc
+
+	loginTimeout time.Duration
+	keepAlive    time.Duration
+	keepAliveMax int
+	conns        chan struct{} // holds a value per connection
+	logins       chan struct{} // and per connection without a login
 }
 
 // New creates a Server with the strict [DefaultConfig].
@@ -116,7 +130,7 @@ func New(store KeyStore, shellFn ShellFunc) (*Server, error) {
 	return NewWithConfig(store, shellFn, DefaultConfig())
 }
 
-// NewWithConfig is [New] with the algorithms of cfg.
+// NewWithConfig is [New] with the algorithms and limits of cfg.
 func NewWithConfig(store KeyStore, shellFn ShellFunc, cfg Config) (*Server, error) {
 	cfg.Normalize()
 	if err := cfg.validate(); err != nil {
@@ -171,6 +185,12 @@ func NewWithConfig(store KeyStore, shellFn ShellFunc, cfg Config) (*Server, erro
 	s := &Server{
 		dial:    cryptopolicy.NewDial(cfg.KeyExchanges.Len(), cfg.Ciphers.Len(), cfg.MACs.Len(), cfg.HostKeys.Len()),
 		shellFn: shellFn,
+
+		loginTimeout: cfg.LoginTimeout,
+		keepAlive:    cfg.KeepAlive,
+		keepAliveMax: cfg.KeepAliveMax,
+		conns:        make(chan struct{}, cfg.MaxConns),
+		logins:       make(chan struct{}, cfg.MaxLogins),
 	}
 	for l := range cryptopolicy.Level(s.dial.Levels()) {
 		lc := base
@@ -219,26 +239,107 @@ func (s *Server) ListenAndServe(port uint16) {
 		println("[ssh] listen error:", err.Error())
 		return
 	}
+	s.serve(ln)
+}
+
+// serve handles the connections of ln until it is closed.
+func (s *Server) serve(ln net.Listener) {
 	defer ln.Close()
+	refusing := false
 	for {
 		conn, err := ln.Accept()
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
 		if err != nil {
 			println("[ssh] accept error:", err.Error())
 			continue
 		}
+		if !s.admit() {
+			if !refusing { // Once, as refused clients come back at will.
+				println("[ssh] too many connections, refusing", conn.RemoteAddr().String())
+			}
+			refusing = true
+			_ = conn.Close()
+			continue
+		}
+		refusing = false
 		go s.handleConn(conn)
 	}
 }
 
+// admit takes a place for a connection that is not logged in yet, and reports
+// whether there was one.
+func (s *Server) admit() bool {
+	select {
+	case s.conns <- struct{}{}:
+	default:
+		return false
+	}
+	select {
+	case s.logins <- struct{}{}:
+		return true
+	default:
+		<-s.conns
+		return false
+	}
+}
+
+// login runs the handshake and the authentication on c, and gives back the place
+// of a connection without a login.
+func (s *Server) login(c net.Conn) (*gossh.ServerConn, <-chan gossh.NewChannel, <-chan *gossh.Request, error) {
+	defer func() { <-s.logins }()
+	if err := c.SetDeadline(time.Now().Add(s.loginTimeout)); err != nil {
+		return nil, nil, nil, err
+	}
+	conn, chans, reqs, err := gossh.NewServerConn(c, s.config())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if err := c.SetDeadline(time.Time{}); err != nil {
+		_ = conn.Close()
+		return nil, nil, nil, err
+	}
+	return conn, chans, reqs, nil
+}
+
+// watch asks the client from time to time whether it is still there, until done
+// is closed. While an answer is missing, c has a deadline. That ends the
+// connection also if a write is blocked, for which Close waits on lneto.
+func (s *Server) watch(c net.Conn, conn gossh.Conn, done <-chan struct{}) {
+	for {
+		select {
+		case <-done:
+			return
+		case <-time.After(s.keepAlive):
+		}
+		if c.SetDeadline(time.Now().Add(time.Duration(s.keepAliveMax)*s.keepAlive)) != nil {
+			return
+		}
+		// Any answer counts: clients refuse the request, as they do not know it.
+		if _, _, err := conn.SendRequest("keepalive@openssh.com", true, nil); err != nil {
+			return
+		}
+		if c.SetDeadline(time.Time{}) != nil {
+			return
+		}
+	}
+}
+
 // handleConn runs the SSH protocol handshake and session loop for one TCP
-// connection.
+// connection that [Server.admit] let in.
 func (s *Server) handleConn(c net.Conn) {
-	sshConn, chans, reqs, err := gossh.NewServerConn(c, s.config())
+	defer func() { <-s.conns }()
+	defer c.Close()
+	sshConn, chans, reqs, err := s.login(c)
 	if err != nil {
 		println("[ssh] handshake error:", err.Error())
 		return
 	}
 	defer sshConn.Close()
+	done := make(chan struct{})
+	defer close(done)
+	go s.watch(c, sshConn, done)
 	println("[ssh] connection from", sshConn.RemoteAddr().String(), "user:", string(sshConn.User()))
 
 	// Discard global requests (keepalive etc.).

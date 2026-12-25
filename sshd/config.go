@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	gossh "golang.org/x/crypto/ssh"
 
@@ -41,10 +42,19 @@ const (
 	KeyExchangeMLKEM1024P384 = "mlkem1024nistp384-sha384"
 )
 
+// Defaults of the limits in [Config].
+const (
+	DefaultLoginTimeout = 30 * time.Second
+	DefaultKeepAlive    = 30 * time.Second
+	DefaultKeepAliveMax = 3
+	DefaultMaxConns     = 8
+	DefaultMaxLogins    = 4
+)
+
 // Config selects what a build allows. The zero value is not useful; start from
 // [DefaultConfig] or call [Config.Normalize].
 //
-// Each list is in tiers from the strongest (see [cryptopolicy]). A [Server]
+// Each list of algorithms is in tiers from the strongest (see [cryptopolicy]). A [Server]
 // starts at level 0, the first tier of every list, and [Server.SetLevel]
 // opens the weaker tiers, never more than the build lists. A list with fewer
 // tiers than the level stays at its weakest.
@@ -72,6 +82,23 @@ type Config struct {
 	// authentication. They are not part of the downgrade levels. Empty means
 	// [DefaultPublicKeyAlgorithms].
 	PublicKeyAlgorithms []string
+
+	// LoginTimeout is how long a client may take from the connection to the end
+	// of its login. Zero means [DefaultLoginTimeout].
+	LoginTimeout time.Duration
+
+	// KeepAlive is the time between questions to a logged in client whether it
+	// is still there. A connection ends when a question has no answer after
+	// KeepAliveMax times that. A client that is idle but answers stays. Zero
+	// means [DefaultKeepAlive] and [DefaultKeepAliveMax].
+	KeepAlive    time.Duration
+	KeepAliveMax int
+
+	// MaxConns bounds the connections, and MaxLogins those of them that are not
+	// logged in yet. One more is closed at once. The network stack of a device
+	// has few sockets, which all its servers share. Zero means
+	// [DefaultMaxConns] and [DefaultMaxLogins].
+	MaxConns, MaxLogins int
 }
 
 // pqKeyExchanges is what the first tier of [Config.KeyExchanges] may contain.
@@ -150,6 +177,21 @@ func (c *Config) Normalize() {
 	if len(c.PublicKeyAlgorithms) == 0 {
 		c.PublicKeyAlgorithms = DefaultPublicKeyAlgorithms()
 	}
+	if c.LoginTimeout == 0 {
+		c.LoginTimeout = DefaultLoginTimeout
+	}
+	if c.KeepAlive == 0 {
+		c.KeepAlive = DefaultKeepAlive
+	}
+	if c.KeepAliveMax == 0 {
+		c.KeepAliveMax = DefaultKeepAliveMax
+	}
+	if c.MaxConns == 0 {
+		c.MaxConns = DefaultMaxConns
+	}
+	if c.MaxLogins == 0 {
+		c.MaxLogins = DefaultMaxLogins
+	}
 }
 
 // ErrInvalidConfig is returned, wrapped, for a Config that [NewWithConfig]
@@ -159,6 +201,9 @@ var ErrInvalidConfig = errors.New("sshd: invalid config")
 // validate checks a normalized config. x/crypto silently drops algorithms it
 // does not implement, which would turn a typo into a server nobody can reach.
 func (c Config) validate() error {
+	if c.LoginTimeout < 0 || c.KeepAlive < 0 || c.KeepAliveMax < 0 || c.MaxConns < 0 || c.MaxLogins < 0 {
+		return fmt.Errorf("%w: a limit is negative", ErrInvalidConfig)
+	}
 	supported := gossh.SupportedAlgorithms()
 	for name, t := range map[string]cryptopolicy.Tiers[string]{
 		"key exchanges": c.KeyExchanges, "ciphers": c.Ciphers, "MACs": c.MACs, "host keys": c.HostKeys,

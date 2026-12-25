@@ -398,6 +398,8 @@ func TestConfigValidation(t *testing.T) {
 		{"unknown MAC", func(c *Config) { c.MACs = cryptopolicy.Tiers[string]{{"nope"}} }},
 		{"unknown host key", func(c *Config) { c.HostKeys = cryptopolicy.Tiers[string]{{"nope"}} }},
 		{"Ed25519 host key", func(c *Config) { c.HostKeys = cryptopolicy.Tiers[string]{{gossh.KeyAlgoED25519}} }},
+		{"negative login timeout", func(c *Config) { c.LoginTimeout = -1 }},
+		{"negative number of connections", func(c *Config) { c.MaxConns = -1 }},
 		{"unknown public key algorithm", func(c *Config) { c.PublicKeyAlgorithms = []string{"nope"} }},
 	}
 	for _, tc := range tests {
