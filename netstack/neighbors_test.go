@@ -370,6 +370,12 @@ func TestNeighborsLearn(t *testing.T) {
 		{name: "ARP", frame: arp(), want: true},
 		{name: "ARP in a frame for another host", frame: arp(), to: macB[:]},
 		{name: "ARP from no hardware address", frame: arp(), at: 22, to: make([]byte, 6)},
+		{name: "ARP answer", frame: arp(), at: 20, to: []byte{0, 2}, want: true},
+		{name: "ARP of another link type", frame: arp(), at: 14, to: []byte{0, 6}},
+		{name: "ARP of another protocol", frame: arp(), at: 16, to: []byte{0x86, 0xdd}},
+		{name: "ARP without hardware addresses", frame: arp(), at: 18, to: []byte{0}},
+		{name: "ARP with long protocol addresses", frame: arp(), at: 19, to: []byte{16}},
+		{name: "RARP", frame: arp(), at: 20, to: []byte{0, 3}},
 		{name: "ARP for another host", frame: arp(), at: 38, to: []byte{192, 168, 0, 7}},
 	}
 	for _, tt := range tests {
@@ -386,11 +392,15 @@ func TestNeighborsLearn(t *testing.T) {
 	}
 }
 
-// BenchmarkLearn has a table that is full of other hosts.
+// BenchmarkLearn has a full table, with the sender in the last place.
 func BenchmarkLearn(b *testing.B) {
 	n := neighbors{mac: macA}
 	n.setPrefix(static)
 	frame := udpFrame(make([]byte, 100), [4]byte{192, 168, 0, 9}, static.Addr().As4())
+	for i := range n.hosts {
+		n.hosts[i].addr = netip.AddrFrom4([4]byte{192, 168, 0, byte(100 + i)})
+	}
+	n.hosts[maxNeighbors-1].addr = netip.AddrFrom4([4]byte{192, 168, 0, 9})
 	for b.Loop() {
 		n.learn(frame)
 	}

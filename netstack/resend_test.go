@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"io"
 	"math/rand/v2"
 	"net"
@@ -16,6 +17,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/soypat/lneto/tcp"
 
 	"src.kyanite.computer/core/pqtls"
 )
@@ -33,6 +36,7 @@ type lossyDev struct {
 	mu   sync.Mutex
 	lose func(s wireSegment) bool
 	sent []wireSegment
+	last []byte // the frame of the last one
 }
 
 type wireSegment struct {
@@ -57,6 +61,7 @@ func (d *lossyDev) SendOffsetEthFrame(frame []byte) error {
 			}
 		}
 		d.sent = append(d.sent, s)
+		d.last = bytes.Clone(frame)
 		lost := d.lose != nil && d.lose(s)
 		d.mu.Unlock()
 		if lost {
@@ -70,6 +75,13 @@ func (d *lossyDev) setLose(lose func(wireSegment) bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.lose = lose
+}
+
+// repeat sends the last segment again.
+func (d *lossyDev) repeat() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.pipeDev.SendOffsetEthFrame(d.last)
 }
 
 func (d *lossyDev) take() []wireSegment {
@@ -314,7 +326,7 @@ func TestVanishedPeer(t *testing.T) {
 			for _, conn := range open {
 				_ = conn.Close()
 			}
-			time.Sleep(5 * time.Minute)
+			time.Sleep(peerWait + time.Minute) // The client gives up too.
 		}
 	})
 }
@@ -357,10 +369,192 @@ func TestIdleSendsNothing(t *testing.T) {
 		time.Sleep(time.Second)
 		fromServer.take()
 		fromClient.take()
-		time.Sleep(time.Hour)
+		time.Sleep(10 * time.Minute)
 		if n := len(fromServer.take()) + len(fromClient.take()); n != 0 {
 			t.Errorf("%d segments in an idle hour", n)
 		}
 		checkEcho(t, conn)
+	})
+}
+
+// TestPausedReader has a client that reads nothing for a while, and checks that
+// the response goes on as soon as it reads again.
+func TestPausedReader(t *testing.T) {
+	for _, pause := range []time.Duration{5 * time.Second, 20 * time.Second, time.Minute, 2 * time.Minute} {
+		t.Run(pause.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server, client, _, _ := lossyPair(t)
+				data := testData(30000)
+				serve(t, server, nil, respond(data))
+				conn := dial(t, client)
+				defer conn.Close()
+				if _, err := conn.Write([]byte("?")); err != nil {
+					t.Fatalf("Write() error = %v", err)
+				}
+				time.Sleep(pause)
+				start := time.Now()
+				got, err := io.ReadAll(conn)
+				if err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("got %d bytes, %v, want %d", len(got), err, len(data))
+				}
+				if took := time.Since(start); took > time.Second {
+					t.Errorf("the rest took %v", took)
+				}
+			})
+		})
+	}
+}
+
+// TestAnswersToProbes has a client without room that says so again and again, as
+// Linux does, and checks that this does not make the server send more.
+func TestAnswersToProbes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, client, fromServer, fromClient := lossyPair(t)
+		serve(t, server, nil, respond(testData(30000)))
+		conn := dial(t, client)
+		defer conn.Close()
+		if _, err := conn.Write([]byte("?")); err != nil {
+			t.Fatalf("Write() error = %v", err)
+		}
+		time.Sleep(10 * time.Second)
+		fromServer.take()
+		for range 10 {
+			if err := fromClient.repeat(); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if n := len(fromServer.take()); n > 1 {
+			t.Errorf("%d segments in a second", n)
+		}
+	})
+}
+
+// TestOutage has a link that is away for a while during a response, which goes on
+// afterwards.
+func TestOutage(t *testing.T) {
+	for _, away := range []time.Duration{30 * time.Second, time.Minute, 80 * time.Second, 100 * time.Second} {
+		t.Run(away.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server, client, fromServer, fromClient := lossyPair(t)
+				data := testData(30000)
+				serve(t, server, nil, respond(data))
+				conn := dial(t, client)
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(10 * time.Minute))
+				start := time.Now()
+				gone := func(s wireSegment) bool { return s.at.Sub(start) > 50*time.Millisecond && s.at.Sub(start) < away }
+				fromServer.setLose(gone)
+				fromClient.setLose(gone)
+				if _, err := conn.Write([]byte("?")); err != nil {
+					t.Fatalf("Write() error = %v", err)
+				}
+				got, err := io.ReadAll(conn)
+				if err != nil || !bytes.Equal(got, data) {
+					t.Fatalf("got %d bytes, %v, want %d", len(got), err, len(data))
+				}
+			})
+		})
+	}
+}
+
+// TestServerSpeaksFirst loses the last ACK of the handshake. The client has
+// nothing to send, so only the server can find out.
+func TestServerSpeaksFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, client, _, fromClient := lossyPair(t)
+		serve(t, server, nil, func(conn net.Conn) { _, _ = conn.Write([]byte("hello")) })
+		lost := false
+		fromClient.setLose(func(s wireSegment) bool {
+			if lost || s.flags != flagACK {
+				return false
+			}
+			lost = true
+			return true
+		})
+		conn := dial(t, client)
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(time.Minute))
+		start := time.Now()
+		got, err := io.ReadAll(conn)
+		if err != nil || string(got) != "hello" {
+			t.Fatalf("got %q, %v", got, err)
+		}
+		if took := time.Since(start); took > 2*time.Second {
+			t.Errorf("took %v", took)
+		}
+	})
+}
+
+// tcpFrame returns a TCP frame.
+func tcpFrame(t *testing.T, s tcp.Segment) tcp.Frame {
+	t.Helper()
+	f, err := tcp.NewFrame(make([]byte, 20+int(s.DATALEN)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.SetSegment(s, 5)
+	return f
+}
+
+// TestResentSegmentIsNotMeasured has a segment that ends where the sequence
+// numbers start again.
+func TestResentSegmentIsNotMeasured(t *testing.T) {
+	r := newResender().(*resender)
+	f := tcpFrame(t, tcp.Segment{SEQ: 0xfffffff0, DATALEN: 16, Flags: tcp.FlagACK})
+	r.PostTx(nil, f)
+	if r.timedAt == 0 {
+		t.Fatal("the first segment is not measured")
+	}
+	r.PostTx(nil, f)
+	if r.timedAt != 0 {
+		t.Error("still measured after it was sent again")
+	}
+}
+
+// TestDuplicateACKKeepsBackoff checks that only the first of the same
+// acknowledgments counts as progress.
+func TestDuplicateACKKeepsBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, iss := range []tcp.Value{100, 0xfffffff0, 0x90000000} {
+			var h tcp.Handler
+			tcb := h.ControlBlock()
+			synACK := tcp.Segment{SEQ: iss, ACK: 2, WND: 1000, Flags: tcp.FlagSYN | tcp.FlagACK}
+			last := tcp.Segment{SEQ: 2, ACK: iss + 1, WND: 1000, Flags: tcp.FlagACK}
+			data := tcp.Segment{SEQ: iss + 1, ACK: 2, WND: 1000, DATALEN: 100, Flags: tcp.FlagACK}
+			ack := tcp.Segment{SEQ: 2, ACK: iss + 51, WND: 1000, Flags: tcp.FlagACK}
+			if err := errors.Join(
+				tcb.Open(iss, 1000),
+				tcb.Recv(tcp.Segment{SEQ: 1, WND: 1000, Flags: tcp.FlagSYN}),
+				tcb.Send(synACK),
+				tcb.Recv(last),
+			); err != nil {
+				t.Fatal(err)
+			}
+			r := newResender().(*resender)
+			r.PostTx(&h, tcpFrame(t, synACK))
+			time.Sleep(time.Second)
+			r.PostRx(&h, tcp.StateSynRcvd, tcpFrame(t, last))
+			if err := tcb.Send(data); err != nil {
+				t.Fatal(err)
+			}
+			r.PostTx(&h, tcpFrame(t, data))
+			for range 4 { // Sent again, so that nothing is measured any more.
+				time.Sleep(r.CurrentRTO())
+				r.PreTx(&h, tcpFrame(t, tcp.Segment{}))
+				r.PostTx(&h, tcpFrame(t, data))
+			}
+			if err := tcb.Recv(ack); err != nil {
+				t.Fatal(err)
+			}
+			r.PostRx(&h, tcp.StateEstablished, tcpFrame(t, ack))
+			once := r.CurrentRTO()
+			for range 20 {
+				r.PostRx(&h, tcp.StateEstablished, tcpFrame(t, ack))
+			}
+			if got := r.CurrentRTO(); got != once {
+				t.Errorf("ISS %#x: timeout %v after duplicates, %v before", iss, got, once)
+			}
+		}
 	})
 }

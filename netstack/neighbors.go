@@ -112,6 +112,10 @@ func (n *neighbors) learn(frame []byte) {
 		}
 		from, to = netip.AddrFrom4([4]byte(frame[26:])), netip.AddrFrom4([4]byte(frame[30:]))
 	case ethernet.TypeARP:
+		// Ethernet, IPv4, their lengths, and the operation: request or answer.
+		if arp := frame[ethLen:]; [6]byte(arp) != [6]byte{0, 1, 8, 0, 6, 4} || arp[6] != 0 || arp[7] != 1 && arp[7] != 2 {
+			return
+		}
 		mac = [6]byte(frame[22:])
 		from, to = netip.AddrFrom4([4]byte(frame[28:])), netip.AddrFrom4([4]byte(frame[38:]))
 	default:
