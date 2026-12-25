@@ -124,11 +124,12 @@ func (s *Store) beginErase() (end func()) {
 }
 
 // hashPassword hashes a new password in one of the slots of the logins.
-func (s *Store) hashPassword(password string) (string, error) {
-	if err := s.slots.acquire(s.cfg.HashWait); err != nil {
+func (s *Store) hashPassword(password string, by Actor) (string, error) {
+	from := SourceKey(by.Source)
+	if err := s.slots.acquire(from, s.cfg.HashWait); err != nil {
 		return "", err
 	}
-	defer s.slots.release()
+	defer s.slots.release(from)
 	return s.cfg.Hasher.Hash(password)
 }
 
@@ -164,7 +165,7 @@ func (s *Store) Create(n NewAccount, by Actor) (Account, error) {
 	if err != nil {
 		return Account{}, err
 	}
-	hash, err := s.hashPassword(n.Password)
+	hash, err := s.hashPassword(n.Password, by)
 	if err != nil {
 		return Account{}, err
 	}
@@ -254,11 +255,11 @@ func (s *Store) Update(name string, e Edit, by Actor) (before, after Account, er
 			return Account{}, Account{}, err
 		}
 		if compared {
-			if err := s.differs(old, *e.Password); err != nil {
+			if err := s.differs(old, *e.Password, by); err != nil {
 				return Account{}, Account{}, err
 			}
 		}
-		if hash, err = s.hashPassword(*e.Password); err != nil {
+		if hash, err = s.hashPassword(*e.Password, by); err != nil {
 			return Account{}, Account{}, err
 		}
 	}
@@ -301,11 +302,12 @@ func (s *Store) owesChange(name string, by Actor) bool {
 }
 
 // differs fails with ErrInvalid if password is the one of hash.
-func (s *Store) differs(hash, password string) error {
-	if err := s.slots.acquire(s.cfg.HashWait); err != nil {
+func (s *Store) differs(hash, password string, by Actor) error {
+	from := SourceKey(by.Source)
+	if err := s.slots.acquire(from, s.cfg.HashWait); err != nil {
 		return err
 	}
-	defer s.slots.release()
+	defer s.slots.release(from)
 	if s.cfg.Hasher.Verify(hash, password) {
 		return invalidf("the password must be changed: the new one is the one the account has")
 	}

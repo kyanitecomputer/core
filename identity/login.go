@@ -13,7 +13,9 @@ import (
 // the account. It fails with ErrInvalidLogin for an unknown or disabled name
 // or a wrong password, without telling which, with a
 // *ThrottledError (ErrThrottled) while earlier failures of the name or the
-// address delay the next try, and with ErrBusy when too many logins wait.
+// address delay the next try, and with ErrBusy when too many logins wait. The
+// addresses take turns, so one that sends many logins does not keep out the
+// others.
 //
 // A login counts as a failure of its name and of its address before its
 // password is hashed, and the count is taken back when the password is right,
@@ -73,14 +75,15 @@ func (s *Store) login(p *pending, name, password, source string, cost int) (Acco
 	}
 	s.mu.Unlock()
 
-	if err := s.slots.acquire(s.cfg.HashWait); err != nil {
+	from := SourceKey(source)
+	if err := s.slots.acquire(from, s.cfg.HashWait); err != nil {
 		s.mu.Lock()
 		s.throttle.undo(res)
 		s.mu.Unlock()
 		fail(ReasonBusy)
 		return Account{}, err
 	}
-	defer s.slots.release()
+	defer s.slots.release(from)
 	h := s.cfg.Hasher
 	work, stale, valid := h.Inspect(hash)
 	ok := valid && h.Verify(hash, password)

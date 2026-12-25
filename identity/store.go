@@ -94,7 +94,8 @@ type Config struct {
 
 	// HashSlots passwords are hashed at a time, as each takes memory and a
 	// core: DefaultHashSlots. HashQueue more may wait for one for HashWait
-	// before they fail with ErrBusy.
+	// before they fail with ErrBusy. The addresses they come from take turns,
+	// and the one with the most waiting gives way when the queue is full.
 	HashSlots int
 	HashQueue int
 	HashWait  time.Duration
