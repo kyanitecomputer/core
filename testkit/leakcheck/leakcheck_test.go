@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"runtime"
 	"runtime/pprof"
+	"strings"
 	"testing"
 
 	"src.kyanite.computer/core/telemetry/keys"
@@ -39,20 +40,36 @@ func assertIn(t *testing.T) string {
 	return r.failure
 }
 
+// leak blocks for good. The profile has a goroutine only once it blocks, so
+// [leaked] looks for this function.
+//
+//go:noinline
+func leak() { <-make(chan struct{}) }
+
+// leaked reports whether a goroutine is blocked in leak.
+func leaked() bool {
+	buf := make([]byte, 1<<20)
+	for g := range strings.SplitSeq(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+		if strings.Contains(g, "[chan receive") && strings.Contains(g, "leakcheck.leak(") {
+			return true
+		}
+	}
+	return false
+}
+
 // TestAssertDetectsLeak covers the failing path only: the leaked goroutine
 // stays for the rest of the process, so a passing run cannot follow it. The
 // supervise tests cover that one.
 func TestAssertDetectsLeak(t *testing.T) {
 	// The goroutine waits on a channel nothing references any more.
 	ctx := pprof.WithLabels(context.Background(), pprof.Labels(string(keys.SupervisePath), "root/leaky"))
-	started := make(chan struct{})
 	go func() {
 		pprof.SetGoroutineLabels(ctx)
-		ch := make(chan struct{})
-		close(started)
-		<-ch
+		leak()
 	}()
-	<-started
+	for !leaked() {
+		runtime.Gosched()
+	}
 
 	if got := assertIn(t); got == "" {
 		t.Fatal("Assert passed with a leaked supervised goroutine")
