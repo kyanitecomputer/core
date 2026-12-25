@@ -11,8 +11,13 @@ import (
 )
 
 // peerWait is how long a connection sends the same data again without progress
-// before it ends, RFC 9293 section 3.8.3.
-const peerWait = 100 * time.Second
+// before it ends, RFC 9293 section 3.8.3. The pauses double, so the last attempt
+// comes at about half of it, and an outage of up to that long is survived.
+const peerWait = 180 * time.Second
+
+// synACKWait is when a SYN-ACK is sent again for the first time. The pauses
+// double, until the pool ends the handshake after tcpEstablishedWait.
+const synACKWait = time.Second
 
 // resender is the retransmission timer of a TCP connection. Without one, lneto
 // sends lost data again only after three duplicate acknowledgments, which do not
@@ -21,7 +26,11 @@ const peerWait = 100 * time.Second
 //   - The handshake gives the first measurement of the round trip.
 //   - The timeout, which doubles each time, goes back to normal as soon as the
 //     peer acknowledges something new, as in Linux.
-//   - A SYN that is repeated because the SYN-ACK got lost is answered.
+//   - A SYN that is repeated because the SYN-ACK got lost is answered. The SYN-ACK
+//     is also sent again by itself, for a client that waits for the server to
+//     speak first and whose last ACK of the handshake got lost.
+//   - When a peer has room again, the data goes on at once, and not when the timer
+//     next expires. Its answers to probes are not duplicate acknowledgments.
 //   - The attempts end after peerWait, so that a peer that is gone does not
 //     hold a socket.
 type resender struct {
@@ -32,11 +41,24 @@ type resender struct {
 	// last said that it has no room. Zero if nothing is in flight.
 	una   tcp.Value
 	since int64
+	// acked is the highest acknowledgment since then.
+	acked tcp.Value
 
-	// next is the end of what was sent, and timed the acknowledgment that ends
-	// the measurement that started at timedAt, zero if there is none.
+	// next is the end of what was sent, if anything was, and timed the
+	// acknowledgment that ends the measurement that started at timedAt, zero if
+	// there is none.
 	next, timed tcp.Value
+	sent        bool
 	timedAt     int64
+
+	// full is set while the peer has no room, and reopened from then on until
+	// the oldest byte was sent again.
+	full, reopened bool
+
+	// synACKAt is when to send the SYN-ACK again, and synACKPause the time to the
+	// one after it.
+	synACKAt    int64
+	synACKPause time.Duration
 }
 
 func newResender() tcp.Policy {
@@ -54,9 +76,16 @@ func (r *resender) Reset() {
 
 // PreRx implements [tcp.Policy].
 func (r *resender) PreRx(h *tcp.Handler, incoming tcp.Frame) bool {
-	if _, flags := incoming.OffsetAndFlags(); h.State() == tcp.StateSynRcvd && flags.HasAny(tcp.FlagSYN) {
+	_, flags := incoming.OffsetAndFlags()
+	if h.State() == tcp.StateSynRcvd && flags.HasAny(tcp.FlagSYN) {
 		h.RequeueControl()
 		return false // lneto would answer with a RST.
+	}
+	tcb := h.ControlBlock()
+	if r.full && r.since != 0 && incoming.WindowSize() == 0 && flags == tcp.FlagACK && len(incoming.Payload()) == 0 &&
+		incoming.Ack() == tcb.SendUNA() && incoming.Seq() == tcb.RecvNext() {
+		r.since = r.nanotime()
+		return false // It says nothing new, and three of them would have lneto resend.
 	}
 	return r.Timer.PreRx(h, incoming)
 }
@@ -68,12 +97,18 @@ func (r *resender) PostRx(h *tcp.Handler, prevState tcp.State, accepted tcp.Fram
 	case r.timedAt != 0 && !ack.LessThan(r.timed):
 		r.ObserveRTT(time.Duration(r.nanotime() - r.timedAt))
 		r.timedAt = 0
-	case r.since != 0 && r.una.LessThan(ack):
+	case r.since != 0 && r.acked.LessThan(ack):
 		// Progress, but of data sent twice, which measures nothing.
 		r.ObserveRTT(r.SmoothedRTT())
 	}
+	if r.acked.LessThan(ack) {
+		r.acked = ack
+	}
 	r.Timer.PostRx(h, prevState, accepted) // Restarts the timer with that.
-	if r.since != 0 && accepted.WindowSize() == 0 {
+	full := accepted.WindowSize() == 0
+	r.reopened = r.Running() && !full && (r.full || r.reopened)
+	r.full = full
+	if r.since != 0 && full {
 		r.since = r.nanotime()
 	}
 }
@@ -82,19 +117,39 @@ func (r *resender) PostRx(h *tcp.Handler, prevState tcp.State, accepted tcp.Fram
 // stack looks for something to send, so it does not read the clock if nothing is
 // in flight.
 func (r *resender) PreTx(h *tcp.Handler, outgoing tcp.Frame) (limit tcp.Size, from tcp.Value, retransmit bool) {
+	if h.State() == tcp.StateSynRcvd {
+		r.resendSYNACK(h)
+	}
 	if !r.Running() {
 		r.since = 0
 		return tcp.TransmitUnlimited, 0, false
 	}
 	now, una := r.nanotime(), h.ControlBlock().SendUNA()
 	if r.since == 0 || una != r.una {
-		r.una, r.since = una, now
+		r.una, r.since, r.acked = una, now, una
 	}
 	if now-r.since > int64(peerWait) {
 		h.Abort()
 		return tcp.TransmitUnlimited, 0, false
 	}
+	if r.reopened {
+		return tcp.TransmitUnlimited, una, true
+	}
 	return r.Timer.PreTx(h, outgoing)
+}
+
+func (r *resender) resendSYNACK(h *tcp.Handler) {
+	now := r.nanotime()
+	switch {
+	case r.synACKAt == 0:
+		r.synACKPause = synACKWait
+	case now < r.synACKAt:
+		return
+	default:
+		h.RequeueControl()
+		r.synACKPause *= 2
+	}
+	r.synACKAt = now + int64(r.synACKPause)
 }
 
 // PostTx implements [tcp.Policy].
@@ -104,12 +159,15 @@ func (r *resender) PostTx(h *tcp.Handler, outgoing tcp.Frame) {
 	if s.LEN() == 0 {
 		return
 	}
+	if s.SEQ.LessThanEq(r.una) {
+		r.reopened = false
+	}
 	end := tcp.Add(s.SEQ, s.LEN())
-	if r.next != 0 && !r.next.LessThan(end) {
+	if r.sent && !r.next.LessThan(end) {
 		r.timedAt = 0 // Sent again: the answer may be to either, RFC 6298 section 3.
 		return
 	}
-	r.next = end
+	r.next, r.sent = end, true
 	if r.timedAt == 0 {
 		r.timed, r.timedAt = end, r.nanotime()
 	}
