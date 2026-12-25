@@ -109,6 +109,43 @@ func staticPair(t *testing.T) (a, b *Stack) {
 	return a, b
 }
 
+// TestFrames has a target move the frames of the server itself.
+func TestFrames(t *testing.T) {
+	server, err := New(Config{MAC: macA, StaticAddr: netip.MustParseAddr("10.0.0.1")})
+	if err != nil {
+		t.Fatalf("New(server) error = %v", err)
+	}
+	client, err := New(Config{MAC: macB, StaticAddr: netip.MustParseAddr("10.0.0.2")})
+	if err != nil {
+		t.Fatalf("New(client) error = %v", err)
+	}
+	devA, devB := newPipe(macA, macB)
+	run(t, client, devB, 0)
+
+	stop := make(chan struct{})
+	var moving sync.WaitGroup
+	moving.Go(func() {
+		in, out := make([]byte, 1518), make([]byte, 1518)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(time.Millisecond):
+			}
+			if _, n, _ := devA.EthPoll(in); n > 0 {
+				_ = server.Frames().IngressPackets([][]byte{in[:n]}, 0)
+			}
+			sizes := []int{0}
+			if err := server.Frames().EgressPackets([][]byte{out}, sizes, 0); err == nil && sizes[0] > 0 {
+				_ = devA.SendOffsetEthFrame(out[:sizes[0]])
+			}
+		}
+	})
+	defer moving.Wait()
+	defer close(stop)
+	echoTCP(t, server, client)
+}
+
 // echoTCP checks that a TCP stream to server comes back unchanged.
 func echoTCP(t *testing.T, server, client *Stack) {
 	t.Helper()
