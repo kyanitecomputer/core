@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"github.com/soypat/lneto"
+	"github.com/soypat/lneto/ethernet"
 	"github.com/soypat/lneto/x/netdev"
 	"github.com/soypat/lneto/x/xnet"
 )
@@ -139,6 +140,7 @@ type Stack struct {
 	ns     xnet.Netstack
 	iface  netdev.Interface[struct{}]
 	runner netdev.Runner[struct{}]
+	hosts  neighbors
 
 	// requesting is set while DHCP asks for a new lease.
 	requesting atomic.Bool
@@ -155,6 +157,9 @@ func New(cfg Config) (*Stack, error) {
 		return nil, err
 	}
 	s := &Stack{cfg: cfg, prefix: netip.PrefixFrom(cfg.StaticAddr, 32)}
+	s.hosts.mac = cfg.MAC
+	s.hosts.setPrefix(s.prefix)
+	s.hosts.setGateway(netip.Addr{}, ethernet.BroadcastAddr())
 	backoff := func() lneto.BackoffStrategy { return cfg.Backoff }
 	err := s.ns.Reset(xnet.NetstackConfig{
 		StackConfig: xnet.StackConfig{
@@ -167,8 +172,7 @@ func New(cfg Config) (*Stack, error) {
 			MaxActiveUDPPorts:   udpPortsPerSocket * cfg.UDPSockets,
 			ICMPQueueLimit:      icmpQueueLimit,
 			AcceptIPv4Broadcast: cfg.AcceptBroadcast,
-			// Learned peers let replies go to the peer's MAC and not
-			// to the broadcast address.
+			// Spares an ARP request for a dial to one of the first peers.
 			PassivePeers: passivePeers,
 		},
 		BackoffStack: cfg.Backoff,
@@ -204,7 +208,8 @@ func staticAddr4(addr netip.Addr) [4]byte {
 }
 
 // Netstack returns the underlying stack, for a target that moves frames
-// without [Stack.Run].
+// without [Stack.Run]. It then has to see to it that frames for hosts on the
+// link go to their hardware addresses.
 func (s *Stack) Netstack() *xnet.Netstack {
 	return &s.ns
 }
@@ -225,7 +230,7 @@ func (s *Stack) Run(ctx context.Context, dev netdev.DevEthernet) error {
 	if err != nil {
 		return fmt.Errorf("netstack: configure runner: %w", err)
 	}
-	return s.runner.Run(ctx, &s.iface, ingress{&s.ns, s})
+	return s.runner.Run(ctx, &s.iface, frames{&s.ns, s})
 }
 
 // Addr returns the IPv4 address of the stack, which is the zero address

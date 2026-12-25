@@ -20,7 +20,8 @@ import (
 	"github.com/soypat/lneto/x/netdev"
 )
 
-// pipeDev is a netdev.DevEthernet whose frames arrive at its peer.
+// pipeDev is a netdev.DevEthernet whose frames arrive at its peer, except for TCP
+// in broadcast frames, which Linux drops too.
 type pipeDev struct {
 	mac  [6]byte
 	peer *pipeDev
@@ -41,6 +42,9 @@ func newPipe(macA, macB [6]byte) (a, b *pipeDev) {
 func (d *pipeDev) HardwareAddr6() ([6]byte, error) { return d.mac, nil }
 
 func (d *pipeDev) SendOffsetEthFrame(frame []byte) error {
+	if isBroadcastTCP(frame) {
+		return nil
+	}
 	d.peer.mu.Lock()
 	defer d.peer.mu.Unlock()
 	d.peer.queue = append(d.peer.queue, append([]byte(nil), frame...))

@@ -248,6 +248,7 @@ func (s *Stack) SetAddr(prefix netip.Prefix) error {
 
 func (s *Stack) setGateway(addr netip.Addr, mac [6]byte) {
 	s.gateway = addr
+	s.hosts.setGateway(addr, mac)
 	s.ns.StackAsync().SetGatewayHardwareAddr(mac)
 }
 
@@ -402,32 +403,55 @@ func (s *Stack) assimilate(prefix netip.Prefix, dns []netip.Addr) error {
 		return fmt.Errorf("netstack: set address: %w", err)
 	}
 	s.prefix = prefix
+	s.hosts.setPrefix(prefix)
 	return nil
 }
 
-// ingress is the stack as the runner sees it. While a lease is requested, it
-// makes broadcasts of the replies that a server addresses to the address it
-// offers: lneto drops those if the stack has another address. It asks for
-// broadcasts then, which RFC 2131 section 4.1 leaves to the server.
-type ingress struct {
+// frames is the stack as the runner sees it. It addresses the frames to hosts on
+// the link, see [neighbors]. While a lease is requested, it makes broadcasts of
+// the replies that a server addresses to the address it offers: lneto drops
+// those if the stack has another address. It asks for broadcasts then, which RFC
+// 2131 section 4.1 leaves to the server.
+type frames struct {
 	*xnet.Netstack
 	s *Stack
 }
 
 // IngressPackets implements [netdev.Stack].
-func (in ingress) IngressPackets(bufs [][]byte, offset int) error {
-	if in.s.requesting.Load() {
-		for _, buf := range bufs {
+func (f frames) IngressPackets(bufs [][]byte, offset int) error {
+	requesting := f.s.requesting.Load()
+	for _, buf := range bufs {
+		if requesting {
 			broadcastReply(buf[offset:])
 		}
+		f.s.hosts.learn(buf[offset:])
 	}
-	return in.Netstack.IngressPackets(bufs, offset)
+	return f.Netstack.IngressPackets(bufs, offset)
+}
+
+// EgressPackets implements [netdev.Stack].
+func (f frames) EgressPackets(bufs [][]byte, sizes []int, offset int) error {
+	if len(bufs) == 0 {
+		return nil
+	}
+	if sizes[0] = f.s.hosts.release(bufs[0][offset:]); sizes[0] > 0 {
+		clear(sizes[1:])
+		return nil
+	}
+	err := f.Netstack.EgressPackets(bufs, sizes, offset)
+	for i := range bufs {
+		if sizes[i] == 0 { // The stack did not touch the rest.
+			break
+		}
+		sizes[i] = f.s.hosts.direct(bufs[i][offset:], sizes[i])
+	}
+	return err
 }
 
 // broadcastReply sets the destination address of an Ethernet frame to the
 // broadcast address if it holds a datagram for a DHCP client.
 func broadcastReply(frame []byte) {
-	const ethLen, minIP, udpLen, protoUDP = 14, 20, 8, 17
+	const udpLen = 8
 	if len(frame) < ethLen+minIP+udpLen || binary.BigEndian.Uint16(frame[12:]) != uint16(ethernet.TypeIPv4) {
 		return
 	}

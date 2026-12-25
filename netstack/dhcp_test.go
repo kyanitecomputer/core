@@ -51,8 +51,10 @@ type request struct {
 	flag      bool // asks for a broadcast reply
 }
 
-// fakeServer is a network of one host, 10.0.0.1, with a DHCP server. It answers
-// ARP requests for the addresses in hosts.
+// fakeServer is a network of the addresses in hosts, which answer ARP requests,
+// and 10.0.0.1 is a DHCP server. As on a real link, nobody gets an IP broadcast
+// in a unicast frame, or a unicast in the frame for another host, and as in Linux
+// a TCP segment in a broadcast frame is dropped.
 type fakeServer struct {
 	pipeDev
 	start time.Time
@@ -70,12 +72,15 @@ type fakeServer struct {
 	delay    time.Duration // of the replies
 	silent   bool
 	drop     int  // loses this many messages, as a link that is not ready
+	isolated bool // the gateway passes nothing on within the subnet
 	deaf     bool // to unicast requests
 	nak      bool
 	requests []request
 	arps     int
 	hosts    map[[4]byte][6]byte
 	lookups  [][4]byte // where DNS queries went
+	lost     int       // frames that nobody got
+	segments []segment // what TCP peers got
 }
 
 func newFakeServer() *fakeServer {
@@ -119,6 +124,13 @@ func (f *fakeServer) SendOffsetEthFrame(frame []byte) error {
 	case 0x0806:
 		f.arp(frame)
 	case 0x0800:
+		if !f.arrives(frame) {
+			f.lost++
+			return nil
+		}
+		if frame[23] == 6 {
+			f.segments = append(f.segments, newSegment(frame))
+		}
 		if frame[23] == 17 && binary.BigEndian.Uint16(frame[36:]) == dhcpv4.DefaultServerPort {
 			f.dhcp(frame)
 		}
@@ -971,6 +983,7 @@ func TestDHCPForgetsTheDNSServer(t *testing.T) {
 			return got
 		}
 		named := [4]byte{10, 0, 0, 53}
+		srv.set(func() { srv.hosts[named] = [6]byte{2, 0, 0, 0, 0, 53} })
 		if got := lookup(); !slices.Contains(got, named) {
 			t.Fatalf("lookups went to %v, want %v", got, named)
 		}
@@ -992,7 +1005,7 @@ func TestIngressRewritesOnlyWhileRequesting(t *testing.T) {
 		rewrites := func() bool {
 			other := [4]byte{10, 0, 0, 77}
 			frame := udpFrame(make([]byte, 342), [4]byte{10, 0, 0, 1}, other)
-			_ = ingress{client.Netstack(), client}.IngressPackets([][]byte{frame}, 0)
+			_ = frames{client.Netstack(), client}.IngressPackets([][]byte{frame}, 0)
 			return [4]byte(frame[30:34]) != other
 		}
 		if rewrites() {
