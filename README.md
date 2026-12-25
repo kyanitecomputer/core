@@ -40,6 +40,7 @@ go get src.kyanite.computer/core
 | `fsm` | Generic compiled hierarchical state machine with snapshot/restore and DOT/Mermaid export |
 | `cfgstore` | Scree-backed typed configuration store |
 | `identity` | The one account store of a device: roles, argon2id passwords, login backoff, audit events; one Scree record per account |
+| `session` | The one table of the open sessions of a device, for Redfish and the web UI: limits, timeouts, end with a change of the account |
 | `passhash` | argon2id password hashing at a cost sized for a BMC |
 | `ramnor` | RAM-backed block device for Scree |
 | `netstack` | lneto TCP/IP stack on an Ethernet device: TCP and UDP sockets for `net.SocketFunc`, DHCP |

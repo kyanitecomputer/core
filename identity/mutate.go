@@ -24,6 +24,38 @@ type Actor struct {
 	Gen uint64
 	// Source is the address the request came from, for the audit log.
 	Source string
+	// Session is the ID of the session the request came in, empty if none:
+	// it outlasts a change of the password of its own account.
+	Session string
+}
+
+// Change tells what keeps something for an account, such as sessions, that
+// the account got another Gen or was deleted.
+type Change struct {
+	Name string
+	// Previous is the Gen before the change, and Gen the one after it, zero
+	// for a deleted account.
+	Previous, Gen uint64
+	// Password says that the account got a new password.
+	Password bool
+	By       Actor
+}
+
+// Subscribe has fn called after every change that ends what was made for an
+// account before: it was saved, the store is unlocked, and the call that
+// made it waits for fn. Changes made at the same time may be told in any
+// order, so fn should ask the store for the account as it is. It must not
+// make a change itself. cancel ends the subscription.
+func (s *Store) Subscribe(fn func(Change)) (cancel func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sub := &fn
+	s.subs = append(slices.Clone(s.subs), sub)
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.subs = slices.DeleteFunc(slices.Clone(s.subs), func(o *func(Change)) bool { return o == sub })
+	}
 }
 
 // authorize reports whether by may change the account named target: an
@@ -46,6 +78,7 @@ func (s *Store) authorize(by Actor, target string, own bool) error {
 // pending is what a change reports once the store is unlocked again.
 type pending struct {
 	events []Event
+	change *Change
 }
 
 func (s *Store) event(p *pending, kind EventKind, by Actor, subject, detail string) {
@@ -60,6 +93,15 @@ func (s *Store) flush(p *pending) {
 		for _, e := range p.events {
 			s.cfg.Audit(e)
 		}
+	}
+	if p.change == nil {
+		return
+	}
+	s.mu.Lock()
+	subs := s.subs
+	s.mu.Unlock()
+	for _, fn := range subs {
+		(*fn)(*p.change)
 	}
 }
 
@@ -313,6 +355,7 @@ func (s *Store) apply(p *pending, name string, e Edit, hash string, by Actor) (b
 				keep = by.Source
 			}
 			s.throttle.forgetKnown(old.Name, keep, s.cfg.Now())
+			p.change = &Change{Name: old.Name, Previous: old.Gen, Gen: n.Gen, Password: e.Password != nil, By: by}
 		}
 	}
 	if e.Password != nil {
@@ -391,6 +434,7 @@ func (s *Store) Delete(name string, by Actor) error {
 		s.throttle.forget(name)
 		s.throttle.forgetKnown(name, "", s.cfg.Now())
 		s.event(&p, EventAccountDeleted, by, name, "")
+		p.change = &Change{Name: old.Name, Previous: old.Gen, By: by}
 		return nil
 	}()
 	s.flush(&p)
