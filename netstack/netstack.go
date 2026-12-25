@@ -45,7 +45,9 @@ const (
 	tcpBufferSize      = 4096
 	tcpQueueSize       = 8
 	tcpEstablishedWait = 30 * time.Second
-	closingWait        = 5 * time.Second
+	closingWait        = 10 * time.Second
+	dialWait           = 2 * time.Second
+	dialTries          = 5
 	passivePeers       = 8
 	icmpQueueLimit     = 4
 	runnerBuffers      = 4
@@ -176,6 +178,9 @@ func New(cfg Config) (*Stack, error) {
 			PassivePeers: passivePeers,
 		},
 		BackoffStack: cfg.Backoff,
+		// A lost SYN is sent again after each dialWait.
+		TCPDialTimeout: dialWait,
+		TCPDialRetries: dialTries,
 		TCPPoolConfig: xnet.TCPPoolConfig{
 			PoolSize:           cfg.TCPSockets,
 			QueueSize:          tcpQueueSize,
@@ -184,6 +189,7 @@ func New(cfg Config) (*Stack, error) {
 			EstablishedTimeout: tcpEstablishedWait,
 			ClosingTimeout:     closingWait,
 			NewBackoff:         backoff,
+			NewPolicy:          newResender,
 		},
 		UDPPoolConfig: xnet.UDPPoolConfig{
 			PoolSize:       cfg.UDPSockets,
