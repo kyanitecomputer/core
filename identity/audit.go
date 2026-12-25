@@ -23,6 +23,9 @@ const (
 	EventPasswordChanged EventKind = "password-changed"
 	EventUnlocked        EventKind = "unlocked"
 	EventPolicyChanged   EventKind = "policy-changed"
+	// EventSessionEnded is for what keeps the sessions, such as the package
+	// session: one was ended by someone else than its owner.
+	EventSessionEnded EventKind = "session-ended"
 )
 
 // Event is a record for the audit log of the device. It never carries a

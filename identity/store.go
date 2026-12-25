@@ -27,9 +27,9 @@
 // LDAP links.
 //
 // Anything that keeps something for an account, such as a session, holds its
-// [Account.Gen] and ends when it changes. Logins and changes are reported as
-// audit [Event]s to the sink of the [Config], which never gets a password or a
-// hash.
+// [Account.Gen] and ends when it changes, which [Store.Subscribe] tells.
+// Logins and changes are reported as audit [Event]s to the sink of the
+// [Config], which never gets a password or a hash.
 package identity
 
 import (
@@ -179,6 +179,7 @@ type Store struct {
 	// rehashAfter is when a login may try to save a new hash again after
 	// saving one failed.
 	rehashAfter time.Time
+	subs        []*func(Change) // replaced, never changed
 }
 
 // rehashCooldown is how long logins do not save a new hash after saving one
@@ -302,6 +303,14 @@ func (s *Store) Get(name string) (Account, bool) {
 		return a.Account.clone(), true
 	}
 	return Account{}, false
+}
+
+// MaxAccounts returns how many accounts the store holds at most: those of the
+// Config, or more if it loaded more.
+func (s *Store) MaxAccounts() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return max(s.cfg.MaxAccounts, len(s.accts))
 }
 
 // HasEnabledAdmin reports whether an enabled Administrator exists, which is
