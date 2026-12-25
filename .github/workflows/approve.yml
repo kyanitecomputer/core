@@ -18,4 +18,13 @@ jobs:
       contents: read
       pull-requests: write
       statuses: read
-    uses: kyanitecomputer/.github/.github/workflows/approve.yml@8bd9761c8d24b7a4a7aa8fbd924543e511ff96dd # main
+    uses: kyanitecomputer/.github/.github/workflows/approve.yml@d1d0e2cf14f8d33c9a4b9cbf1cc36ce7a966fe8b # main
+    with:
+      required-checks: |
+        codeql / analyze
+        go / golangci-lint
+        go / lint
+        go / test
+        proptest / golangci-lint
+        proptest / lint
+        proptest / test

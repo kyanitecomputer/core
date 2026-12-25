@@ -16,6 +16,6 @@ jobs:
       actions: read
       contents: read
       security-events: write
-    uses: kyanitecomputer/.github/.github/workflows/codeql.yml@8bd9761c8d24b7a4a7aa8fbd924543e511ff96dd # main
+    uses: kyanitecomputer/.github/.github/workflows/codeql.yml@d1d0e2cf14f8d33c9a4b9cbf1cc36ce7a966fe8b # main
     with:
       build-command: go build ./...
