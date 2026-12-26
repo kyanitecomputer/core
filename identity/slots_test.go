@@ -4,6 +4,7 @@
 package identity
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -140,6 +141,28 @@ func TestLoginsOfOneAccountDoNotKeepOutOthers(t *testing.T) {
 			wg.Wait()
 		})
 	}
+}
+
+// TestChangePasswordOvertaken: a change of the account while the old password is
+// checked is not a wrong password.
+func TestChangePasswordOvertaken(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := open(t, func(c *Config) { c.Hasher = slowHasher{} })
+		f.admin(t)
+		ops := f.create(t, "ops", pwAdmin, Operator)
+		done := make(chan error)
+		go func() {
+			done <- f.ChangePassword(pwAdmin, "the new password!", Actor{Name: "ops", Gen: ops.Gen, Source: "10.0.0.1"})
+		}()
+		time.Sleep(time.Second)
+		role := ReadOnly
+		if _, _, err := f.Update("ops", Edit{Role: &role}, Actor{}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrSuperseded) {
+			t.Errorf("ChangePassword: %v, want %v", err, ErrSuperseded)
+		}
+	})
 }
 
 // TestTwoLoginsOfOneAddress logs in twice at once from one address while three

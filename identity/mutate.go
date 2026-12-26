@@ -4,6 +4,7 @@
 package identity
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -428,11 +429,17 @@ func with(m map[string]*acct, name string, a *acct) map[string]*acct {
 // changed.
 func (s *Store) ChangePassword(from, to string, by Actor) error {
 	acc, err := s.Authenticate(by.Name, from, by.Source)
-	if err != nil {
+	if errors.Is(err, ErrInvalidLogin) {
+		// Also what a login gets whose account changed during the check.
+		acc, _ = s.Get(by.Name)
+	} else if err != nil {
 		return err
 	}
 	if by.Gen != 0 && acc.Gen != by.Gen {
 		return ErrSuperseded
+	}
+	if err != nil {
+		return err
 	}
 	by.Gen = acc.Gen
 	_, _, err = s.Update(by.Name, Edit{Password: &to}, by)
