@@ -1,13 +1,13 @@
 module src.kyanite.computer/core
 
-go 1.27
+go 1.27.0
 
 require (
 	connectrpc.com/connect/v2 v2.2.0
-	github.com/nats-io/jwt/v2 v2.8.3
+	github.com/nats-io/jwt/v2 v2.9.1
 	github.com/nats-io/nats-server/v2 v2.12.1
-	github.com/nats-io/nats.go v1.55.0
-	github.com/nats-io/nkeys v0.4.17
+	github.com/nats-io/nats.go v1.56.0
+	github.com/nats-io/nkeys v0.5.1
 	github.com/nats-io/nuid v1.0.1
 	github.com/soypat/lneto v0.4.1-0.20261222195253-4a1a0a057bc1
 	go.opentelemetry.io/otel v1.48.0
