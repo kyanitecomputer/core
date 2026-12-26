@@ -28,8 +28,9 @@ const lingerWait = time.Minute
 // side open can delay for as long as it likes. So when few sockets are free,
 // those that the application closed are ended, with a RST if data is left. That
 // takes a peer that has everything, took nothing for closingWait, or needed more
-// than lingerWait, and the one that waits longest comes first. A connection that
-// the application did not close is never ended.
+// than lingerWait. The host with the most connections that wait gives up one
+// first, that which waits longest, so that one host cannot push out the others. A
+// connection that the application did not close is never ended.
 type sockets struct {
 	*xnet.TCPPool
 	reserve int
@@ -38,6 +39,8 @@ type sockets struct {
 	mu    sync.Mutex
 	all   []*socket
 	short bool // too few were free, and no more could be ended
+	// closed counts the connections of each host that wait to end.
+	closed map[netip.Addr]int
 }
 
 // socket is what the pool knows about a connection.
@@ -49,7 +52,8 @@ type socket struct {
 	waiting atomic.Int64
 
 	conn     *tcp.Conn // nil until it is lent for the first time
-	returned bool      // to the pool, which lends it again once it ended
+	remote   netip.Addr
+	returned bool // to the pool, which lends it again once it ended
 }
 
 func newSockets(stack *xnet.StackAsync, cfg xnet.TCPPoolConfig) (*sockets, error) {
@@ -57,6 +61,7 @@ func newSockets(stack *xnet.StackAsync, cfg xnet.TCPPoolConfig) (*sockets, error
 	p := &sockets{
 		reserve: int(cfg.PoolSize) / socketReserve,
 		clock:   func() int64 { return int64(time.Since(start)+closingWait) + 1 },
+		closed:  make(map[netip.Addr]int, cfg.PoolSize),
 	}
 	// The pool calls both for one connection after the other.
 	cfg.NewPolicy = func() tcp.Policy {
@@ -79,7 +84,7 @@ func (p *sockets) GetTCP(local, remote netip.AddrPort, active bool) (*tcp.Conn, 
 		return nil, nil, err
 	}
 	s, _ := data.(*socket) // NewUserData made it.
-	s.conn, s.returned = conn, false
+	s.conn, s.remote, s.returned = conn, remote.Addr(), false
 	s.waiting.Store(0)
 	p.makeRoom(p.reserve)
 	return conn, data, nil
@@ -110,9 +115,13 @@ func (p *sockets) CheckTimeouts() {
 // makeRoom ends connections until want sockets are free or about to be.
 func (p *sockets) makeRoom(want int) {
 	free := 0
+	clear(p.closed)
 	for _, s := range p.all {
-		if s.free() || s.waiting.Load() < 0 {
+		switch at := s.waiting.Load(); {
+		case at < 0 || s.free():
 			free++
+		case at > 0:
+			p.closed[s.remote]++
 		}
 	}
 	for free < want {
@@ -122,6 +131,7 @@ func (p *sockets) makeRoom(want int) {
 		}
 		if s.waiting.CompareAndSwap(since, -since) { // Else its peer made progress just now.
 			free++
+			p.closed[s.remote]--
 		}
 	}
 	p.short = free < want
@@ -129,11 +139,14 @@ func (p *sockets) makeRoom(want int) {
 
 // next returns the connection to end first, and since when it waits, or nil.
 func (p *sockets) next() (next *socket, since int64) {
-	due := p.clock() - int64(closingWait)
+	due, most := p.clock()-int64(closingWait), 0
 	for _, s := range p.all {
 		at := s.waiting.Load()
-		if at > 0 && at <= due && (next == nil || at < since) && !s.free() {
-			next, since = s, at
+		if at <= 0 || at > due {
+			continue
+		}
+		if n := p.closed[s.remote]; (next == nil || n > most || n == most && at < since) && !s.free() {
+			next, since, most = s, at, n
 		}
 	}
 	return next, since

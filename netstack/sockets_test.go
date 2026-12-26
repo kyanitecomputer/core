@@ -252,6 +252,38 @@ func TestSlowReaderAmongOthers(t *testing.T) {
 	}
 }
 
+// TestHostWithFewConnections has a client that got everything but reads it slowly,
+// while another host uses up the sockets with connections that wait. Those are to
+// end first, although the one of the client waits longer than most of them.
+func TestHostWithFewConnections(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		server, clients := newHosts(t, 2)
+		serve(t, server, nil, respond(testData(tcpBufferSize)))
+		conn, err := tryDial(t, clients[1], 7)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = conn.Write([]byte("?"))
+		time.Sleep(time.Second)
+		stop := time.Now().Add(8 * time.Second)
+		for i := 0; time.Now().Before(stop); i++ {
+			other, err := tryDial(t, clients[0], 7)
+			if err != nil {
+				t.Fatalf("dial %d: %v", i, err)
+			}
+			_, _ = other.Write([]byte("?"))
+			_, _ = io.ReadAll(other)
+			time.Sleep(50 * time.Millisecond)
+			if i%20 == 0 {
+				n, _ := conn.Read(make([]byte, 500))
+				if n != 500 {
+					t.Fatalf("read %d bytes after %d other connections, want 500", n, i)
+				}
+			}
+		}
+	})
+}
+
 // TestFreeSocketsAreNotEnded has fewer free sockets than the reserve, all used
 // before, and checks that the pool does not take those for ones to end.
 func TestFreeSocketsAreNotEnded(t *testing.T) {
