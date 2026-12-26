@@ -16,7 +16,7 @@ require (
 	go.opentelemetry.io/proto/otlp v1.12.0
 	golang.org/x/crypto v0.62.0
 	google.golang.org/protobuf v1.36.12
-	src.kyanite.computer/schema/gen/go v0.0.0-20261215205830-f073ae29b865
+	src.kyanite.computer/schema/gen/go v0.0.0-20261225162420-d7907658d023
 	src.kyanite.computer/scree v0.0.0-20261224221030-096490ba59d0
 	src.kyanite.computer/scree/jetstream v0.0.0-20261224221030-096490ba59d0
 )

@@ -157,7 +157,7 @@ func TestSharedTableKeepsItsTimeout(t *testing.T) {
 			t.Fatal(err)
 		}
 		own := newInProcessClient(t, webui.NewAuthHandler(anyone))
-		shared := newInProcessClient(t, webui.NewSessionAuthHandler(store.Authenticate, table))
+		shared := newInProcessClient(t, webui.NewSessionAuthHandler(store, table))
 		a := loginAs(t, own, "root", "")
 		ctx, info := newCall("")
 		if _, err := shared.Login(ctx, &v1.LoginRequest{Username: "root", Password: "correct horse battery"}); err != nil {
@@ -179,13 +179,10 @@ func TestSessionAuthHandler(t *testing.T) {
 	}
 	var fail error
 	var from string
-	client := newInProcessClient(t, webui.NewSessionAuthHandler(func(u, p, source string) (identity.Account, error) {
+	client := newInProcessClient(t, webui.NewSessionAuthHandler(accounts{store, func(source string) error {
 		from = source
-		if fail != nil {
-			return identity.Account{}, fail
-		}
-		return store.Authenticate(u, p, source)
-	}, table), peer("[fe80::1]:4711"))
+		return fail
+	}}, table), peer("[fe80::1]:4711"))
 
 	req := &v1.LoginRequest{Username: "root", Password: "correct horse battery"}
 	ctx, info := newCall("")
@@ -227,6 +224,19 @@ func TestSessionAuthHandler(t *testing.T) {
 			t.Errorf("%v: Login error %v, want code %v", tt.err, err, tt.want)
 		}
 	}
+}
+
+// accounts are those of a store, unless login fails.
+type accounts struct {
+	*identity.Store
+	login func(source string) error
+}
+
+func (a accounts) Authenticate(name, password, source string) (identity.Account, error) {
+	if err := a.login(source); err != nil {
+		return identity.Account{}, err
+	}
+	return a.Store.Authenticate(name, password, source)
 }
 
 // peer sets the address of the client, which an in-process call has none of.
