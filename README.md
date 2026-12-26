@@ -1,25 +1,34 @@
 # core
 
-The shared device microkernel for the [Kyanite](https://github.com/kyanitecomputer)
-stack.
+The part of [Cairn](https://github.com/kyanitecomputer/cairn) and [Vein](https://github.com/kyanitecomputer/vein) that is the same: what a device
+needs to run many services in one Go program without an operating system. It runs bare
+metal under [TamaGo](https://github.com/usbarmory/tamago) and on Linux.
 
-> **Status:** experimental — expect breaking changes.
+> **Experimental.** Expect breaking changes.
 
-## Overview
+A device is a list of services. The operator starts them, contains their panics and
+restarts them:
 
-`core` provides the common runtime that Kyanite device firmware (such as
-[cairn](https://github.com/kyanitecomputer/cairn) and
-[vein](https://github.com/kyanitecomputer/vein)) is assembled from: an
-actor-style supervision tree, an embedded NATS message bus with capability-based
-auth, telemetry, a compiled state-machine engine, configuration storage, and the
-management/web surfaces. It is designed to run bare-metal under TamaGo as well as
-on a host.
-
-## Import
+```go
+cfg := operator.DefaultConfig()
+cfg.Name = "bmc"
+cfg.Services = []operator.Service{
+	operator.PermanentFunc("sensors", pollSensors), // func(context.Context) error
+	operator.Permanent(sshServer),                  // a service.Service
+}
+op, err := operator.New(cfg)
+if err != nil {
+	panic(err)
+}
+err = op.Run(ctx)
+```
 
 ```sh
 go get src.kyanite.computer/core
 ```
+
+The packages `mgmt` and `natscore` need [our nats-server fork](https://github.com/kyanitecomputer/nats-server). Copy the
+`replace` line from core's `go.mod` into yours if you use them.
 
 ## Packages
 
@@ -50,26 +59,21 @@ go get src.kyanite.computer/core
 | `webui` | ConnectRPC management UI mux, HTTPS serving, SPA hosting |
 | `webui/static` | Files of the SPA and the redirect to HTTPS, without ConnectRPC and protobuf |
 
-## Architecture
+Test helpers are in `testkit`; the [testing guide](https://github.com/kyanitecomputer/.github/blob/main/TESTING.md) shows how to use them.
 
-See the design notes in this repository:
+## Design notes
 
-- `supervise-architecture.md`
-- `nats-auth-architecture.md`
-- `otel-embedded-go-architecture.md`
-- `fsm-embedded-architecture.md`
-- `ROADMAP.md`
+[Supervision](supervise-architecture.md), [state machines](fsm-embedded-architecture.md),
+[NATS and authorization](nats-auth-architecture.md),
+[telemetry](otel-embedded-go-architecture.md), [roadmap](ROADMAP.md).
 
 ## Contributing
 
-See the org-wide [CONTRIBUTING guide](https://github.com/kyanitecomputer/.github/blob/main/CONTRIBUTING.md).
-Contributions are dual-licensed.
-
-## Security
-
-See the org-wide [SECURITY policy](https://github.com/kyanitecomputer/.github/blob/main/SECURITY.md).
+The [contributing guide](https://github.com/kyanitecomputer/.github/blob/main/CONTRIBUTING.md) applies to all Kyanite repositories.
+Working with an LLM? [AGENTS.md](AGENTS.md) is written for it, and
+[Using LLMs](https://github.com/kyanitecomputer/.github/blob/main/CONTRIBUTING.md#using-llms) has the
+rules. Please report vulnerabilities [in private](https://github.com/kyanitecomputer/.github/blob/main/SECURITY.md).
 
 ## License
 
-Dual-licensed under either of Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)) or
-MIT ([LICENSE-MIT](LICENSE-MIT)) at your option.
+[Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
