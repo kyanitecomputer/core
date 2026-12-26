@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 // Package mgmt bootstraps a Kyanite node's management plane: the embedded NATS
-// server (natscore) with JetStream backed by Scree, the auth callout plane
-// (auth), and the client connection layer (bus), assembled into one handle that
-// the device runtimes (vein, cairn) start at boot.
+// server (natscore), with JetStream backed by Scree if the node stores messages,
+// the auth callout plane (auth), and the client connection layer (bus),
+// assembled into one handle that the device runtimes (vein, cairn) start at
+// boot.
 //
 // The baseline is a pure-IPC node: the server listens only on the in-process
 // transport (no network sockets), so local supervise children authenticate with
@@ -35,10 +36,12 @@ type Config struct {
 	// Policy is the compiled authorization policy for this node's principals.
 	Policy *auth.Policy
 	// StoreDir is the JetStream store directory (a mount point name on device).
+	// Without one the server runs without JetStream: it passes messages on and
+	// keeps none.
 	StoreDir string
 	// RAMStoreSize, when > 0, registers a RAM-backed Scree JetStream store of
 	// that many bytes before starting the server (used until flash-backed
-	// storage is wired).
+	// storage is wired). It needs StoreDir.
 	RAMStoreSize int64
 	// WriteDeadline bounds how long the server waits for a local client to
 	// take data before it drops the client. The in-process transport has no
@@ -76,6 +79,9 @@ func Start(cfg Config) (*Plane, error) {
 	cfg.Normalize()
 	if cfg.Policy == nil {
 		return nil, fmt.Errorf("mgmt: policy is required")
+	}
+	if cfg.RAMStoreSize > 0 && cfg.StoreDir == "" {
+		return nil, fmt.Errorf("mgmt: a RAM store needs a store directory")
 	}
 	if cfg.RAMStoreSize > 0 {
 		if _, err := natscore.RegisterRAMStore(cfg.RAMStoreSize); err != nil {
@@ -127,6 +133,7 @@ func Start(cfg Config) (*Plane, error) {
 // callout enabled. cfg must be normalized.
 func serverOptions(cfg Config, callout natscore.AuthCallout) (*server.Options, error) {
 	opts := natscore.Options(cfg.StoreDir)
+	opts.JetStream = cfg.StoreDir != ""
 	opts.DontListen = true // pure-IPC baseline; network listeners added later
 	opts.Websocket.Port = 0
 	opts.WriteDeadline = cfg.WriteDeadline
