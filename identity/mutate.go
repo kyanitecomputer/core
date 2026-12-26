@@ -421,15 +421,21 @@ func with(m map[string]*acct, name string, a *acct) map[string]*acct {
 	return out
 }
 
-// ChangePassword gives the account named name the password to, if from is
-// its password as the owner knows it. A failure counts as a failed login from
-// source. The new password is the owner's own, so it need not be changed.
-func (s *Store) ChangePassword(name, from, to, source string) error {
-	acc, err := s.Authenticate(name, from, source)
+// ChangePassword gives the account by.Name the password to, if from is its
+// password as the owner knows it. A failure counts as a failed login from
+// by.Source, and is delayed like one, so that whoever has only a session cannot
+// guess the password. The new password is the owner's own, so it need not be
+// changed.
+func (s *Store) ChangePassword(from, to string, by Actor) error {
+	acc, err := s.Authenticate(by.Name, from, by.Source)
 	if err != nil {
 		return err
 	}
-	_, _, err = s.Update(name, Edit{Password: &to}, Actor{Name: name, Gen: acc.Gen, Source: source})
+	if by.Gen != 0 && acc.Gen != by.Gen {
+		return ErrSuperseded
+	}
+	by.Gen = acc.Gen
+	_, _, err = s.Update(by.Name, Edit{Password: &to}, by)
 	return err
 }
 

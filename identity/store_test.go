@@ -157,17 +157,17 @@ func TestMustChangeIsNotBypassed(t *testing.T) {
 			t.Fatalf("%s: changed the account: %+v", tt.name, a)
 		}
 	}
-	if err := f.ChangePassword("root", pwAdmin, pwAdmin, ""); !errors.Is(err, ErrInvalid) {
+	if err := f.ChangePassword(pwAdmin, pwAdmin, Actor{Name: "root"}); !errors.Is(err, ErrInvalid) {
 		t.Errorf("ChangePassword to the same: %v, want ErrInvalid", err)
 	}
-	if err := f.ChangePassword("root", pwAdmin, pwOther, ""); err != nil {
+	if err := f.ChangePassword(pwAdmin, pwOther, Actor{Name: "root"}); err != nil {
 		t.Fatal(err)
 	}
 	if a := get(); a.MustChange {
 		t.Error("another password left the flag")
 	}
 	// Without the flag, and for the console, the password may stay.
-	if err := f.ChangePassword("root", pwOther, pwOther, ""); err != nil {
+	if err := f.ChangePassword(pwOther, pwOther, Actor{Name: "root"}); err != nil {
 		t.Errorf("the same password when no change is required: %v", err)
 	}
 	if _, _, err := f.Update("root", Edit{MustChange: new(true)}, Actor{}); err != nil {
@@ -269,13 +269,16 @@ func TestChangePasswordNeedsTheOld(t *testing.T) {
 	f.create(t, "ops", pwOther, Operator)
 	f.create(t, "root", pwAdmin, Administrator)
 	pw := "the new password!"
-	if err := f.ChangePassword("ops", "not the password", pw, "10.0.0.1"); !errors.Is(err, ErrInvalidLogin) {
+	if err := f.ChangePassword("not the password", pw, Actor{Name: "ops", Source: "10.0.0.1"}); !errors.Is(err, ErrInvalidLogin) {
 		t.Fatalf("with a wrong old password: %v", err)
 	}
-	if err := f.ChangePassword("ops", pwOther, "short", "10.0.0.1"); !errors.Is(err, ErrInvalid) {
+	if err := f.ChangePassword(pwOther, "short", Actor{Name: "ops", Source: "10.0.0.1"}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("with a weak new password: %v", err)
 	}
-	if err := f.ChangePassword("ops", pwOther, pw, "10.0.0.1"); err != nil {
+	if err := f.ChangePassword(pwOther, pw, Actor{Name: "ops", Gen: 1}); !errors.Is(err, ErrSuperseded) {
+		t.Fatalf("for an account that changed since: %v", err)
+	}
+	if err := f.ChangePassword(pwOther, pw, Actor{Name: "ops", Source: "10.0.0.1"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.Authenticate("ops", pwOther, ""); err == nil {
@@ -283,6 +286,27 @@ func TestChangePasswordNeedsTheOld(t *testing.T) {
 	}
 	if a, err := f.Authenticate("ops", pw, ""); err != nil || a.MustChange {
 		t.Errorf("the new password: %+v, %v", a, err)
+	}
+}
+
+// TestChangePasswordIsNoOracle: guesses at the old password wait like failed
+// logins, with which they are counted.
+func TestChangePasswordIsNoOracle(t *testing.T) {
+	f := open(t, nil)
+	f.create(t, "ops", pwOther, Operator)
+	by := Actor{Name: "ops", Source: "10.0.0.1"}
+	var err error
+	for n := 0; !errors.Is(err, ErrThrottled); n++ {
+		if n > 20 {
+			t.Fatal("20 guesses in a row were checked")
+		}
+		err = f.ChangePassword("not the password", "the new password!", by)
+	}
+	if err := f.ChangePassword(pwOther, "the new password!", by); !errors.Is(err, ErrThrottled) {
+		t.Errorf("the right one during the delay: %v", err)
+	}
+	if _, err := f.Authenticate("ops", pwOther, by.Source); !errors.Is(err, ErrThrottled) {
+		t.Errorf("a login during the delay: %v", err)
 	}
 }
 
