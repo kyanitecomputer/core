@@ -73,7 +73,9 @@ type Config struct {
 
 	// TCPSockets and UDPSockets size the pools of sockets that listeners
 	// and dials share. A TCP socket takes about 10 KB, and a connection holds
-	// one until it is closed on both sides. While none is free, the stack
+	// one until it is closed on both sides. When less than an eighth is free,
+	// connections that the application closed are ended if their peers have
+	// everything, took nothing for 10 s or needed more than a minute. While none is free, the stack
 	// refuses a new connection with a RST, so a server that limits its
 	// connections has to stay below. Defaults 32 and 8.
 	TCPSockets, UDPSockets uint16
@@ -140,6 +142,7 @@ func (c *Config) normalize() error {
 type Stack struct {
 	cfg    Config
 	ns     xnet.Netstack
+	tcp    xnet.StackGo // with the TCP sockets; ns has the others
 	iface  netdev.Interface[struct{}]
 	runner netdev.Runner[struct{}]
 	hosts  neighbors
@@ -178,19 +181,6 @@ func New(cfg Config) (*Stack, error) {
 			PassivePeers: passivePeers,
 		},
 		BackoffStack: cfg.Backoff,
-		// A lost SYN is sent again after each dialWait.
-		TCPDialTimeout: dialWait,
-		TCPDialRetries: dialTries,
-		TCPPoolConfig: xnet.TCPPoolConfig{
-			PoolSize:           cfg.TCPSockets,
-			QueueSize:          tcpQueueSize,
-			TxBufSize:          tcpBufferSize,
-			RxBufSize:          tcpBufferSize,
-			EstablishedTimeout: tcpEstablishedWait,
-			ClosingTimeout:     closingWait,
-			NewBackoff:         backoff,
-			NewPolicy:          newResender,
-		},
 		UDPPoolConfig: xnet.UDPPoolConfig{
 			PoolSize:       cfg.UDPSockets,
 			ClosingTimeout: closingWait,
@@ -200,6 +190,24 @@ func New(cfg Config) (*Stack, error) {
 	if err != nil {
 		return nil, fmt.Errorf("netstack: reset stack: %w", err)
 	}
+	pool, err := newSockets(s.ns.StackAsync(), xnet.TCPPoolConfig{
+		PoolSize:           cfg.TCPSockets,
+		QueueSize:          tcpQueueSize,
+		TxBufSize:          tcpBufferSize,
+		RxBufSize:          tcpBufferSize,
+		EstablishedTimeout: tcpEstablishedWait,
+		ClosingTimeout:     closingWait,
+		NewBackoff:         backoff,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("netstack: make TCP sockets: %w", err)
+	}
+	s.tcp = s.ns.StackAsync().StackGo(cfg.Backoff, xnet.StackGoConfig{
+		TCPPool: pool,
+		// A lost SYN is sent again after each dialWait.
+		TCPDialTimeout: dialWait,
+		TCPDialRetries: dialTries,
+	})
 	if err := s.ns.EnableICMP(true); err != nil {
 		return nil, fmt.Errorf("netstack: enable ICMP: %w", err)
 	}
@@ -219,7 +227,8 @@ func (s *Stack) Frames() netdev.Stack {
 	return frames{&s.ns, s}
 }
 
-// Netstack returns the underlying stack, for what this package does not offer.
+// Netstack returns the underlying stack, for what this package does not offer. It
+// has no TCP sockets, those are in [Stack.Socket].
 // Frames go through [Stack.Frames] instead, which sends those for hosts on the
 // link to their hardware addresses.
 func (s *Stack) Netstack() *xnet.Netstack {
@@ -288,6 +297,9 @@ func (s *Stack) Socket(ctx context.Context, network string, family, sotype int, 
 	remote, err := addrPort(raddr)
 	if err != nil {
 		return nil, fmt.Errorf("netstack: remote address: %w", err)
+	}
+	if network == "tcp" || network == "tcp4" {
+		return s.tcp.SocketNetip(ctx, network, family, sotype, local, remote)
 	}
 	return s.ns.Socket(ctx, network, family, sotype, local, remote)
 }
