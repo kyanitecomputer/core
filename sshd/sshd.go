@@ -38,13 +38,15 @@
 //
 // # Authentication
 //
-// Two auth methods are supported:
+// Clients log in with the name and the password, or one of the keys, of an
+// account (see [Accounts]) that is an Administrator, as the console can do
+// everything. There is no default password: [Server.ListenAndServe] opens its
+// port once an administrator exists, who is created on the serial console. A
+// connection ends when its account is deleted, disabled, locked or gets another
+// password or role.
 //
-//   - Password: stored under "ssh.password" (default: "admin").
-//   - Public key: authorized keys stored as newline-separated OpenSSH wire
-//     format (base64-encoded marshalled public key bytes) under
-//     "ssh.authorized_keys".  Each line is one key. The accepted algorithms
-//     are [Config.PublicKeyAlgorithms].
+// Earlier versions kept a password in clear text ("ssh.password") and keys
+// without an account ("ssh.authorized_keys"). [New] deletes both.
 //
 // # Limits
 //
@@ -55,7 +57,7 @@
 //
 // # Architecture
 //
-// ListenAndServe accepts TCP connections through Go's net package, then hands
+// [Server.ListenAndServe] accepts TCP connections through Go's net package, then hands
 // them off to golang.org/x/crypto/ssh for protocol handling.
 //
 // Each SSH session spawns the provided ShellFunc.  The ShellFunc receives the
@@ -68,14 +70,11 @@
 package sshd
 
 import (
-	"bytes"
-	"crypto/rsa"
-	"encoding/base64"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	"strings"
 	"time"
 
 	gossh "golang.org/x/crypto/ssh"
@@ -91,25 +90,21 @@ type KeyStore interface {
 	// [cfgstore.ErrNotFound] says that there is none.
 	Get(key string) ([]byte, error)
 	Set(key string, val []byte) error
+	Delete(key string) error
 }
 
 // ShellFunc is called with the accepted SSH channel to run an interactive
 // session.  It should block until the session ends.
 type ShellFunc func(rw io.ReadWriter)
 
-// KV keys used by this package. The host key slots are in hostKeyKinds.
-const (
-	keyPassword     = "ssh.password"        // plaintext password (default "admin")
-	keyAuthorizedKs = "ssh.authorized_keys" // newline-separated base64 public keys
-)
-
 // Server is the SSH management server.
 type Server struct {
 	// cfgs has one configuration per level; a connection takes the one of
 	// the level at its start.
-	cfgs    []*gossh.ServerConfig
-	dial    *cryptopolicy.Dial
-	shellFn ShellFunc
+	cfgs     []*gossh.ServerConfig
+	dial     *cryptopolicy.Dial
+	accounts Accounts
+	shellFn  ShellFunc
 
 	loginTimeout time.Duration
 	keepAlive    time.Duration
@@ -120,20 +115,28 @@ type Server struct {
 
 // New creates a Server with the strict [DefaultConfig].
 //
-//   - store is used to persist the host keys, password, and authorized keys.
+//   - store is used to persist the host keys.
+//   - accounts are who may log in.
 //   - shellFn is called for each accepted interactive session.
 //
 // If the store cannot be read or host key generation fails (e.g. crypto/rand
 // not seeded on first boot), New returns an error and the caller should retry
 // or fall back to serial console only.
-func New(store KeyStore, shellFn ShellFunc) (*Server, error) {
-	return NewWithConfig(store, shellFn, DefaultConfig())
+func New(store KeyStore, accounts Accounts, shellFn ShellFunc) (*Server, error) {
+	return NewWithConfig(store, accounts, shellFn, DefaultConfig())
 }
 
 // NewWithConfig is [New] with the algorithms and limits of cfg.
-func NewWithConfig(store KeyStore, shellFn ShellFunc, cfg Config) (*Server, error) {
+func NewWithConfig(store KeyStore, accounts Accounts, shellFn ShellFunc, cfg Config) (*Server, error) {
+	if accounts == nil {
+		return nil, ErrNoAccounts
+	}
 	cfg.Normalize()
 	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+
+	if err := removeLegacy(store); err != nil {
 		return nil, err
 	}
 
@@ -146,51 +149,21 @@ func NewWithConfig(store KeyStore, shellFn ShellFunc, cfg Config) (*Server, erro
 		signers[algo] = signer
 	}
 
-	password, err := loadPassword(store)
-	if err != nil {
-		return nil, fmt.Errorf("sshd: password: %w", err)
-	}
-	authorizedKeys, err := loadAuthorizedKeys(store)
-	if err != nil {
-		return nil, fmt.Errorf("sshd: authorized keys: %w", err)
-	}
-
-	base := gossh.ServerConfig{
-		PublicKeyAuthAlgorithms: cfg.PublicKeyAlgorithms,
-		// Password authentication.
-		PasswordCallback: func(_ gossh.ConnMetadata, pass []byte) (*gossh.Permissions, error) {
-			if string(pass) == password {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("sshd: invalid password")
-		},
-	}
-
-	// Public-key authentication (optional; only if any keys are stored).
-	if len(authorizedKeys) > 0 {
-		base.PublicKeyCallback = func(_ gossh.ConnMetadata, key gossh.PublicKey) (*gossh.Permissions, error) {
-			if bits := rsaBits(key); bits != 0 && bits < RSAMinBits {
-				return nil, fmt.Errorf("sshd: RSA key shorter than %d bits", RSAMinBits)
-			}
-			keyBytes := key.Marshal()
-			for _, ak := range authorizedKeys {
-				if bytes.Equal(ak.Marshal(), keyBytes) {
-					return &gossh.Permissions{}, nil
-				}
-			}
-			return nil, fmt.Errorf("sshd: unauthorized key")
-		}
-	}
-
 	s := &Server{
-		dial:    cryptopolicy.NewDial(cfg.KeyExchanges.Len(), cfg.Ciphers.Len(), cfg.MACs.Len(), cfg.HostKeys.Len()),
-		shellFn: shellFn,
+		dial:     cryptopolicy.NewDial(cfg.KeyExchanges.Len(), cfg.Ciphers.Len(), cfg.MACs.Len(), cfg.HostKeys.Len()),
+		accounts: accounts,
+		shellFn:  shellFn,
 
 		loginTimeout: cfg.LoginTimeout,
 		keepAlive:    cfg.KeepAlive,
 		keepAliveMax: cfg.KeepAliveMax,
 		conns:        make(chan struct{}, cfg.MaxConns),
 		logins:       make(chan struct{}, cfg.MaxLogins),
+	}
+	base := gossh.ServerConfig{
+		PublicKeyAuthAlgorithms: cfg.PublicKeyAlgorithms,
+		PasswordCallback:        s.checkPassword,
+		PublicKeyCallback:       s.checkKey,
 	}
 	for l := range cryptopolicy.Level(s.dial.Levels()) {
 		lc := base
@@ -220,26 +193,21 @@ func (s *Server) SetLevel(l cryptopolicy.Level) error { return s.dial.Set(l) }
 // config returns the configuration of the current level.
 func (s *Server) config() *gossh.ServerConfig { return s.cfgs[s.dial.Level()] }
 
-// rsaBits returns the modulus size of an RSA key, and 0 for any other key.
-func rsaBits(key gossh.PublicKey) int {
-	if ck, ok := key.(gossh.CryptoPublicKey); ok {
-		if pub, ok := ck.CryptoPublicKey().(*rsa.PublicKey); ok {
-			return pub.N.BitLen()
-		}
+// ListenAndServe waits until an enabled Administrator exists, then accepts TCP
+// connections on the given port and handles each as an SSH session, until ctx
+// is done.
+func (s *Server) ListenAndServe(ctx context.Context, port uint16) error {
+	if !s.waitAdmin(ctx) {
+		return ctx.Err()
 	}
-	return 0
-}
-
-// ListenAndServe accepts TCP connections on the given port and handles each as
-// an SSH session. It runs forever; call from a goroutine.
-func (s *Server) ListenAndServe(port uint16) {
-	println("[ssh] listening on port", int(port))
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", port))
 	if err != nil {
-		println("[ssh] listen error:", err.Error())
-		return
+		return fmt.Errorf("sshd: %w", err)
 	}
+	println("[ssh] listening on port", int(port))
+	defer context.AfterFunc(ctx, func() { _ = ln.Close() })()
 	s.serve(ln)
+	return ctx.Err()
 }
 
 // serve handles the connections of ln until it is closed.
@@ -303,14 +271,25 @@ func (s *Server) login(c net.Conn) (*gossh.ServerConn, <-chan gossh.NewChannel, 
 	return conn, chans, reqs, nil
 }
 
-// watch asks the client from time to time whether it is still there, until done
-// is closed. While an answer is missing, c has a deadline. That ends the
+// watch ends the connection once its login no longer stands, see
+// [Server.stands], and asks the client from time to time whether it is still
+// there, until done is closed. While an answer is missing, c has a deadline. That ends the
 // connection also if a write is blocked, for which Close waits on lneto.
-func (s *Server) watch(c net.Conn, conn gossh.Conn, done <-chan struct{}) {
+func (s *Server) watch(c net.Conn, conn *gossh.ServerConn, done <-chan struct{}) {
+	changed, stop := s.changes(conn.User())
+	defer stop()
 	for {
+		// Also before the first wait, for a change since the login, and at every
+		// keepalive, as the store does not tell of every change.
+		if !s.stands(conn) {
+			_ = conn.Close()
+			return
+		}
 		select {
 		case <-done:
 			return
+		case <-changed:
+			continue
 		case <-time.After(s.keepAlive):
 		}
 		if c.SetDeadline(time.Now().Add(time.Duration(s.keepAliveMax)*s.keepAlive)) != nil {
@@ -417,45 +396,4 @@ func load(store KeyStore, key string) ([]byte, error) {
 		return nil, nil
 	}
 	return v, err
-}
-
-// loadPassword returns the stored SSH password or the default "admin".
-func loadPassword(store KeyStore) (string, error) {
-	v, err := load(store, keyPassword)
-	if err != nil {
-		return "", err
-	}
-	if len(v) == 0 {
-		return "admin", nil
-	}
-	return string(v), nil
-}
-
-// loadAuthorizedKeys returns the list of authorized public keys from the store.
-// Keys are stored one per line, base64-encoded (ssh.PublicKey.Marshal() output).
-func loadAuthorizedKeys(store KeyStore) ([]gossh.PublicKey, error) {
-	raw, err := load(store, keyAuthorizedKs)
-	if err != nil {
-		return nil, err
-	}
-	var keys []gossh.PublicKey
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		// Stored as base64(key.Marshal()) — decode and parse.
-		decoded, err := base64.StdEncoding.DecodeString(line)
-		if err != nil {
-			println("[ssh] skipping malformed authorized key:", err.Error())
-			continue
-		}
-		key, err := gossh.ParsePublicKey(decoded)
-		if err != nil {
-			println("[ssh] skipping invalid authorized key:", err.Error())
-			continue
-		}
-		keys = append(keys, key)
-	}
-	return keys, nil
 }

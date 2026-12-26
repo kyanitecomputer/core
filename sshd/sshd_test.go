@@ -9,7 +9,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
-	"encoding/base64"
 	"errors"
 	"io"
 	"net"
@@ -38,6 +37,7 @@ func (m memStore) Get(k string) ([]byte, error) {
 }
 
 func (m memStore) Set(k string, v []byte) error { m[k] = v; return nil }
+func (m memStore) Delete(k string) error        { delete(m, k); return nil }
 
 // failStore is a memStore whose value under key cannot be read.
 type failStore struct {
@@ -55,7 +55,7 @@ func (s failStore) Get(k string) ([]byte, error) {
 
 func newServer(t testing.TB, store memStore, cfg Config) *Server {
 	t.Helper()
-	srv, err := NewWithConfig(store, func(io.ReadWriter) {}, cfg)
+	srv, err := NewWithConfig(store, newAccounts(t), func(io.ReadWriter) {}, cfg)
 	if err != nil {
 		t.Fatalf("NewWithConfig: %v", err)
 	}
@@ -103,7 +103,7 @@ func handshake(t testing.TB, srv *Server, cc *gossh.ClientConfig) result {
 	t.Helper()
 	cc.User = "admin"
 	if cc.Auth == nil {
-		cc.Auth = []gossh.AuthMethod{gossh.Password("admin")}
+		cc.Auth = []gossh.AuthMethod{gossh.Password(password)}
 	}
 	var r result
 	cc.HostKeyCallback = func(_ string, _ net.Addr, key gossh.PublicKey) error {
@@ -274,15 +274,6 @@ func TestHandshakeCiphers(t *testing.T) {
 	}
 }
 
-// authorize stores keys as the authorized_keys of a new store.
-func authorize(keys ...gossh.PublicKey) memStore {
-	var lines []string
-	for _, k := range keys {
-		lines = append(lines, base64.StdEncoding.EncodeToString(k.Marshal()))
-	}
-	return memStore{keyAuthorizedKs: []byte(strings.Join(lines, "\n"))}
-}
-
 func signerOf(t testing.TB, key any) gossh.Signer {
 	t.Helper()
 	s, err := gossh.NewSignerFromKey(key)
@@ -322,7 +313,10 @@ func TestPublicKeyAuth(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			signer := signerOf(t, tc.key)
-			srv := newServer(t, authorize(signer.PublicKey()), tc.server)
+			srv, err := NewWithConfig(memStore{}, keyed{newAccounts(t), signer.PublicKey().Marshal()}, nil, tc.server)
+			if err != nil {
+				t.Fatal(err)
+			}
 			r := handshake(t, srv, &gossh.ClientConfig{Auth: []gossh.AuthMethod{gossh.PublicKeys(signer)}})
 			if (r.clientErr == nil) != tc.ok {
 				t.Fatalf("client error = %v, want success=%v", r.clientErr, tc.ok)
@@ -361,7 +355,7 @@ func TestCorruptHostKeyIsAnError(t *testing.T) {
 			cfg := DefaultConfig()
 			cfg.HostKeys = cryptopolicy.Tiers[string]{{algo}}
 			store := memStore{hostKeyKinds[algo].slot: []byte("garbage")}
-			if _, err := NewWithConfig(store, nil, cfg); err == nil {
+			if _, err := NewWithConfig(store, newAccounts(t), nil, cfg); err == nil {
 				t.Fatal("NewWithConfig accepted a corrupt host key")
 			}
 			if string(store[hostKeyKinds[algo].slot]) != "garbage" {
@@ -406,7 +400,7 @@ func TestConfigValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := DefaultConfig()
 			tc.edit(&cfg)
-			if _, err := NewWithConfig(memStore{}, nil, cfg); !errors.Is(err, ErrInvalidConfig) {
+			if _, err := NewWithConfig(memStore{}, newAccounts(t), nil, cfg); !errors.Is(err, ErrInvalidConfig) {
 				t.Fatalf("NewWithConfig error = %v, want ErrInvalidConfig", err)
 			}
 		})
@@ -547,7 +541,7 @@ func TestKeyExchangeMLKEM1024P384(t *testing.T) {
 	}
 	cfg := DefaultConfig()
 	cfg.KeyExchanges = cryptopolicy.Tiers[string]{{KeyExchangeMLKEM1024P384}}
-	srv, err := NewWithConfig(memStore{}, nil, cfg)
+	srv, err := NewWithConfig(memStore{}, newAccounts(t), nil, cfg)
 	if !supported {
 		if !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("NewWithConfig error = %v, want ErrInvalidConfig", err)
@@ -565,10 +559,10 @@ func TestKeyExchangeMLKEM1024P384(t *testing.T) {
 
 func TestStoreReadErrorIsAnError(t *testing.T) {
 	errRead := errors.New("flash read error")
-	for _, key := range []string{keyPassword, keyAuthorizedKs, hostKeyKinds[HostKeyECDSAP384].slot} {
+	for _, key := range []string{hostKeyKinds[HostKeyECDSAP384].slot} {
 		t.Run(key, func(t *testing.T) {
 			store := memStore{key: []byte("stored")}
-			if _, err := New(failStore{store, key, errRead}, nil); !errors.Is(err, errRead) {
+			if _, err := New(failStore{store, key, errRead}, newAccounts(t), nil); !errors.Is(err, errRead) {
 				t.Errorf("New = %v, want %v", err, errRead)
 			}
 			if got := string(store[key]); got != "stored" {
@@ -576,21 +570,4 @@ func TestStoreReadErrorIsAnError(t *testing.T) {
 			}
 		})
 	}
-}
-
-func FuzzLoadAuthorizedKeys(f *testing.F) {
-	key := signerOf(f, ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))).PublicKey()
-	f.Add([]byte(base64.StdEncoding.EncodeToString(key.Marshal()) + "\n# comment\n\nnot base64"))
-	f.Add([]byte("AAAA"))
-	f.Fuzz(func(t *testing.T, raw []byte) {
-		keys, err := loadAuthorizedKeys(memStore{keyAuthorizedKs: raw})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, k := range keys {
-			if k == nil {
-				t.Fatal("nil key")
-			}
-		}
-	})
 }
