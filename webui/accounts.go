@@ -25,7 +25,7 @@ type checkedAccounts struct {
 
 var _ session.Accounts = (*checkedAccounts)(nil)
 
-// login is an Authenticator.
+// login does what the Authenticate method of an identity.Store does.
 func (c *checkedAccounts) login(username, password, _ string) (identity.Account, error) {
 	r, ok := c.check(username, password)
 	if !ok {

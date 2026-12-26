@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -32,15 +33,18 @@ const accessTokenTTL = time.Hour
 // owns only session/cookie mechanics, not the credential source.
 type CredentialChecker func(username, password string) (role v1.UserRole, ok bool)
 
-// Authenticator checks a password for a login from the address source, as the
-// Authenticate method of an identity.Store does, and fails with its errors.
-type Authenticator func(username, password, source string) (identity.Account, error)
+// Accounts are the accounts whose owners log in: an identity.Store. Its errors
+// decide what a client is told.
+type Accounts interface {
+	Authenticate(name, password, source string) (identity.Account, error)
+	ChangePassword(from, to string, by identity.Actor) error
+}
 
 // AuthHandler is a minimal same-origin implementation of schema.v1.AuthService:
 // password Login returns a short-lived access token in the body and sets an
 // HttpOnly refresh cookie; GetCurrentUser re-mints the access token from the
 // cookie (boot/reload survival); Logout clears it. Unimplemented RPCs
-// (WebAuthn, OIDC, ChangePassword, …) return CodeUnimplemented via the embedded
+// (WebAuthn, OIDC, …) return CodeUnimplemented via the embedded
 // base.
 //
 // The cookie is the token of a session of the kind [session.Web], with the
@@ -54,26 +58,32 @@ type Authenticator func(username, password, source string) (identity.Account, er
 type AuthHandler struct {
 	schemav1connect.UnimplementedAuthServiceHandler
 
-	login    Authenticator
+	login func(name, password, source string) (identity.Account, error)
+	// change is nil where passwords cannot be changed.
+	change   func(from, to string, by identity.Actor) error
 	sessions *session.Table
 	entropy  io.Reader // access token randomness; crypto/rand in production
 }
 
 // NewAuthHandler builds an AuthHandler validating credentials with check, with
-// a session table of its own, whose sessions last 12 h whether used or not.
+// a session table of its own, whose sessions last 12 h whether used or not. It
+// does not change passwords.
 func NewAuthHandler(check CredentialChecker) *AuthHandler {
 	accounts := &checkedAccounts{check: check}
 	table, err := session.New(session.Config{Accounts: accounts})
 	if err != nil {
 		panic(err) // the defaults are valid
 	}
-	return NewSessionAuthHandler(accounts.login, table)
+	return &AuthHandler{login: accounts.login, sessions: table, entropy: rand.Reader}
 }
 
-// NewSessionAuthHandler builds an AuthHandler that checks passwords with login
-// and keeps its sessions in table, which other surfaces may share.
-func NewSessionAuthHandler(login Authenticator, table *session.Table) *AuthHandler {
-	return &AuthHandler{login: login, sessions: table, entropy: rand.Reader}
+// NewSessionAuthHandler builds an AuthHandler for accounts that keeps its
+// sessions in table, which is one of the same accounts and which other surfaces
+// may share.
+func NewSessionAuthHandler(accounts Accounts, table *session.Table) *AuthHandler {
+	return &AuthHandler{
+		login: accounts.Authenticate, change: accounts.ChangePassword, sessions: table, entropy: rand.Reader,
+	}
 }
 
 // accessToken returns a new access token.
@@ -123,10 +133,7 @@ func (a *AuthHandler) Login(ctx context.Context, req *v1.LoginRequest) (*v1.Logi
 	if err != nil {
 		return nil, err
 	}
-	source := info.PeerAddr
-	if host, _, err := net.SplitHostPort(source); err == nil {
-		source = host
-	}
+	source := sourceOf(info)
 	acc, err := a.login(req.GetUsername(), req.GetPassword(), source)
 	if err != nil {
 		return nil, loginError(err)
@@ -164,21 +171,112 @@ func (a *AuthHandler) GetCurrentUser(ctx context.Context, _ *v1.GetCurrentUserRe
 	if err != nil {
 		return nil, err
 	}
-	id, _ := cookieID(info.RequestHeader())
-	s, acc, ok := a.sessions.Authenticate(id, session.Web)
-	if !ok {
-		return nil, connect.NewError(connect.CodeUnauthenticated, "no session")
+	s, acc, err := a.authenticate(info)
+	if err != nil {
+		return nil, err
 	}
 	tok, err := a.accessToken()
 	if err != nil {
 		return nil, err
 	}
 	return &v1.GetCurrentUserResponse{
-		Username:    acc.Name,
-		Role:        userRole(acc.Role),
-		AccessToken: tok,
-		ExpiresAt:   expiry(s),
+		Username:           acc.Name,
+		Role:               userRole(acc.Role),
+		AccessToken:        tok,
+		ExpiresAt:          expiry(s),
+		MustChangePassword: acc.MustChange,
 	}, nil
+}
+
+// ChangePassword gives the account of the session another password. The session
+// stays, and the others of the account end. A wrong current password is
+// PermissionDenied: Unauthenticated would tell the client that its session is
+// over.
+func (a *AuthHandler) ChangePassword(ctx context.Context, req *v1.ChangePasswordRequest) (*v1.ChangePasswordResponse, error) {
+	if a.change == nil {
+		return a.UnimplementedAuthServiceHandler.ChangePassword(ctx, req)
+	}
+	info, err := callInfo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s, acc, err := a.authenticate(info)
+	if err != nil {
+		return nil, err
+	}
+	err = a.change(req.GetCurrentPassword(), req.GetNewPassword(), identity.Actor{
+		Name: acc.Name, Gen: acc.Gen, Source: sourceOf(info), Session: s.ID,
+	})
+	if err != nil {
+		return nil, changeError(err)
+	}
+	return &v1.ChangePasswordResponse{}, nil
+}
+
+// changeError is the client-visible form of a failed change of a password.
+func changeError(err error) *connect.Error {
+	switch {
+	case errors.Is(err, identity.ErrInvalidLogin):
+		return connect.NewError(connect.CodePermissionDenied, "the current password is wrong")
+	case errors.Is(err, identity.ErrInvalid):
+		return connect.NewError(connect.CodeInvalidArgument, strings.TrimPrefix(err.Error(), identity.ErrInvalid.Error()+": "))
+	case errors.Is(err, identity.ErrThrottled):
+		return connect.NewError(connect.CodeResourceExhausted, "too many wrong passwords or changes, retry later")
+	case errors.Is(err, identity.ErrBusy):
+		return connect.NewError(connect.CodeUnavailable, "too many logins at once, retry later")
+	case errors.Is(err, identity.ErrSuperseded):
+		return connect.NewError(connect.CodeAborted, "the account changed meanwhile")
+	}
+	return connect.NewError(connect.CodeInternal, "could not change the password").WithCause(err)
+}
+
+// RequireSession returns the interceptor that keeps every service of a server
+// from clients without a session, and from accounts that have to change their
+// password first. What the AuthService offers to them it leaves alone. A call is
+// a use of its session.
+func (a *AuthHandler) RequireSession() connect.ServerInterceptor {
+	return func(next connect.ServerFunc) connect.ServerFunc {
+		return func(ctx context.Context, spec connect.Spec, stream connect.ServerStream) error {
+			switch spec.Procedure {
+			case schemav1connect.AuthServiceLoginProcedure,
+				schemav1connect.AuthServiceLogoutProcedure,
+				schemav1connect.AuthServiceGetCurrentUserProcedure,
+				schemav1connect.AuthServiceChangePasswordProcedure,
+				schemav1connect.AuthServiceListOIDCProvidersProcedure:
+				return next(ctx, spec, stream)
+			}
+			info, err := callInfo(ctx)
+			if err != nil {
+				return err
+			}
+			_, acc, err := a.authenticate(info)
+			if err != nil {
+				return err
+			}
+			if acc.MustChange {
+				return connect.NewError(connect.CodePermissionDenied, "the password must be changed first")
+			}
+			return next(ctx, spec, stream)
+		}
+	}
+}
+
+// authenticate returns the session of the cookie of a call, and its account.
+func (a *AuthHandler) authenticate(info *connect.CallInfo) (session.Session, identity.Account, error) {
+	id, _ := cookieID(info.RequestHeader())
+	s, acc, ok := a.sessions.Authenticate(id, session.Web)
+	if !ok {
+		return session.Session{}, identity.Account{}, connect.NewError(connect.CodeUnauthenticated, "no session")
+	}
+	return s, acc, nil
+}
+
+// sourceOf returns the address that a call came from.
+func sourceOf(info *connect.CallInfo) string {
+	if host, _, err := net.SplitHostPort(info.PeerAddr); err == nil {
+		return host
+	}
+	return info.PeerAddr
 }
 
 // Logout revokes the session server-side and expires the cookie.
