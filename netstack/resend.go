@@ -4,6 +4,8 @@
 package netstack
 
 import (
+	"errors"
+	"io"
 	"time"
 
 	"github.com/soypat/lneto/tcp"
@@ -33,9 +35,16 @@ const synACKWait = time.Second
 //     next expires. Its answers to probes are not duplicate acknowledgments.
 //   - The attempts end after peerWait, so that a peer that is gone does not
 //     hold a socket.
+//   - It tells the pool since when a connection that the application closed waits
+//     for its peer, and ends it when the pool needs the socket.
 type resender struct {
 	rto.Timer
 	nanotime func() int64
+	socket   *socket
+	// closedAt is when the application closed the connection, and waitUNA what the
+	// peer had acknowledged at the time in socket.waiting.
+	closedAt int64
+	waitUNA  tcp.Value
 
 	// una is the oldest byte in flight, and since when it is that or the peer
 	// last said that it has no room. Zero if nothing is in flight.
@@ -61,9 +70,8 @@ type resender struct {
 	synACKPause time.Duration
 }
 
-func newResender() tcp.Policy {
-	start := time.Now()
-	r := &resender{nanotime: func() int64 { return int64(time.Since(start)) + 1 }}
+func newResender(nanotime func() int64, s *socket) tcp.Policy {
+	r := &resender{nanotime: nanotime, socket: s}
 	_ = r.Timer.Configure(r.nanotime) // It fails only without a clock.
 	return r
 }
@@ -71,7 +79,7 @@ func newResender() tcp.Policy {
 // Reset implements [tcp.Policy].
 func (r *resender) Reset() {
 	r.Timer.Reset()
-	*r = resender{Timer: r.Timer, nanotime: r.nanotime}
+	*r = resender{Timer: r.Timer, nanotime: r.nanotime, socket: r.socket}
 }
 
 // PreRx implements [tcp.Policy].
@@ -111,6 +119,7 @@ func (r *resender) PostRx(h *tcp.Handler, prevState tcp.State, accepted tcp.Fram
 	if r.since != 0 && full {
 		r.since = r.nanotime()
 	}
+	r.wait(h)
 }
 
 // PreTx implements [tcp.Policy]. It is called for every connection each time the
@@ -119,6 +128,9 @@ func (r *resender) PostRx(h *tcp.Handler, prevState tcp.State, accepted tcp.Fram
 func (r *resender) PreTx(h *tcp.Handler, outgoing tcp.Frame) (limit tcp.Size, from tcp.Value, retransmit bool) {
 	if h.State() == tcp.StateSynRcvd {
 		r.resendSYNACK(h)
+	}
+	if r.wait(h); r.socket.waiting.Load() < 0 && closed(h) && r.end(h) {
+		return 0, 0, false
 	}
 	if !r.Running() {
 		r.since = 0
@@ -136,6 +148,71 @@ func (r *resender) PreTx(h *tcp.Handler, outgoing tcp.Frame) (limit tcp.Size, fr
 		return tcp.TransmitUnlimited, una, true
 	}
 	return r.Timer.PreTx(h, outgoing)
+}
+
+// wait keeps the time in socket.waiting once the application closed the
+// connection.
+func (r *resender) wait(h *tcp.Handler) {
+	una, at := h.ControlBlock().SendUNA(), r.socket.waiting.Load()
+	if at < 0 || at > 0 && una == r.waitUNA || !closed(h) {
+		return
+	}
+	now := r.nanotime()
+	if at == 0 {
+		r.closedAt = now
+	}
+	r.waitUNA = una
+	now = min(now, r.closedAt+int64(lingerWait-closingWait))
+	if h.State() == tcp.StateFinWait2 {
+		now -= int64(closingWait) // It has everything.
+	}
+	r.socket.waiting.CompareAndSwap(at, max(now, 1))
+}
+
+// end ends the connection, as the pool needs the socket, and reports whether it
+// could. A peer that has everything gets no RST, as that could make it drop what
+// its application did not read yet.
+func (r *resender) end(h *tcp.Handler) bool {
+	tcb := h.ControlBlock()
+	switch {
+	case h.State() == tcp.StateFinWait2:
+		h.Abort()
+		return true
+	case h.State().TxDataOpen() && h.BufferedUnsent() == 0:
+		return false // The FIN goes out now.
+	}
+	seq := tcb.SendNext()
+	if r.full {
+		seq = tcb.SendUNA() // The peer did not take the byte of the probe.
+	}
+	tcb.QueueRST(seq)
+	return true
+}
+
+// errClosing is what lneto returns for a connection that was closed before.
+var errClosing = func() error {
+	var h tcp.Handler
+	buf := make([]byte, 1024)
+	if err := errors.Join(h.SetBuffers(buf[:512], buf[512:], 1), h.OpenListen(1, 0), h.Close()); err != nil {
+		panic(err)
+	}
+	return h.Close()
+}()
+
+// closed reports whether the application closed the connection for both
+// directions. What was written before may still wait for the peer.
+func closed(h *tcp.Handler) bool {
+	if !h.State().IsSynchronized() {
+		return false // The handshake.
+	}
+	if _, _, err := h.BufferedData(); !errors.Is(err, io.EOF) {
+		return false
+	}
+	if !h.State().TxDataOpen() {
+		return true
+	}
+	_, err := h.Write(nil)
+	return errors.Is(err, errClosing)
 }
 
 func (r *resender) resendSYNACK(h *tcp.Handler) {

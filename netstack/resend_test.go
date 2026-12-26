@@ -116,6 +116,11 @@ func lossyPair(t *testing.T) (server, client *Stack, fromServer, fromClient *los
 	return start(macA, serverNet, fromServer), start(macB, clientNet, fromClient), fromServer, fromClient
 }
 
+func testResender() *resender {
+	start := time.Now()
+	return newResender(func() int64 { return int64(time.Since(start)) + 1 }, &socket{}).(*resender)
+}
+
 func dial(t *testing.T, client *Stack) net.Conn {
 	t.Helper()
 	c, err := client.Socket(t.Context(), "tcp", syscall.AF_INET, syscall.SOCK_STREAM, nil, &net.TCPAddr{IP: serverNet.Addr().AsSlice(), Port: 7})
@@ -500,7 +505,7 @@ func tcpFrame(t *testing.T, s tcp.Segment) tcp.Frame {
 // TestResentSegmentIsNotMeasured has a segment that ends where the sequence
 // numbers start again.
 func TestResentSegmentIsNotMeasured(t *testing.T) {
-	r := newResender().(*resender)
+	r := testResender()
 	f := tcpFrame(t, tcp.Segment{SEQ: 0xfffffff0, DATALEN: 16, Flags: tcp.FlagACK})
 	r.PostTx(nil, f)
 	if r.timedAt == 0 {
@@ -531,7 +536,7 @@ func TestDuplicateACKKeepsBackoff(t *testing.T) {
 			); err != nil {
 				t.Fatal(err)
 			}
-			r := newResender().(*resender)
+			r := testResender()
 			r.PostTx(&h, tcpFrame(t, synACK))
 			time.Sleep(time.Second)
 			r.PostRx(&h, tcp.StateSynRcvd, tcpFrame(t, last))
