@@ -176,7 +176,7 @@ func (l *memListener) dial(t *testing.T) *memConn {
 func login(t *testing.T, c net.Conn) gossh.Channel {
 	t.Helper()
 	conn, chans, reqs, err := gossh.NewClientConn(c, "bmc", &gossh.ClientConfig{
-		User: "admin", Auth: []gossh.AuthMethod{gossh.Password("admin")}, HostKeyCallback: gossh.InsecureIgnoreHostKey(),
+		User: "admin", Auth: []gossh.AuthMethod{gossh.Password(password)}, HostKeyCallback: gossh.InsecureIgnoreHostKey(),
 	})
 	if err != nil {
 		t.Fatalf("login: %v", err)
@@ -211,7 +211,7 @@ func checkEcho(t *testing.T, ch gossh.Channel) {
 // testServer runs f in a bubble with a server that has shell for its sessions.
 func testServer(t *testing.T, cfg Config, shell ShellFunc, f func(t *testing.T, l *memListener)) {
 	t.Helper()
-	srv, err := NewWithConfig(memStore{}, shell, cfg)
+	srv, err := NewWithConfig(memStore{}, newAccounts(t), shell, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +311,7 @@ func TestClientLeavesDuringOutput(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			ended := make(chan struct{})
-			srv, err := NewWithConfig(memStore{}, func(rw io.ReadWriter) {
+			srv, err := NewWithConfig(memStore{}, newAccounts(t), func(rw io.ReadWriter) {
 				defer close(ended)
 				for {
 					if _, err := rw.Write(make([]byte, 100)); err != nil {
