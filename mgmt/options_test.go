@@ -61,6 +61,11 @@ func TestServerOptions(t *testing.T) {
 			cfg:     Config{StoreDir: "/store"},
 			wantErr: true,
 		},
+		{
+			name:         "no JetStream without a store directory",
+			callout:      callout,
+			wantDeadline: DefaultWriteDeadline,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -75,11 +80,14 @@ func TestServerOptions(t *testing.T) {
 			if opts.WriteDeadline != tt.wantDeadline {
 				t.Errorf("WriteDeadline = %v, want %v", opts.WriteDeadline, tt.wantDeadline)
 			}
+			if want := tt.cfg.StoreDir != ""; opts.JetStream != want {
+				t.Errorf("JetStream = %v, want %v", opts.JetStream, want)
+			}
 			if !opts.DontListen || opts.Websocket.Port != 0 {
 				t.Errorf("DontListen=%v websocket port=%d, want in-process only", opts.DontListen, opts.Websocket.Port)
 			}
-			if opts.StoreDir != "/store" || opts.AuthCallout == nil {
-				t.Errorf("StoreDir=%q AuthCallout=%v, want /store and the callout", opts.StoreDir, opts.AuthCallout)
+			if opts.StoreDir != tt.cfg.StoreDir || opts.AuthCallout == nil {
+				t.Errorf("StoreDir=%q AuthCallout=%v, want %q and the callout", opts.StoreDir, opts.AuthCallout, tt.cfg.StoreDir)
 			}
 		})
 	}

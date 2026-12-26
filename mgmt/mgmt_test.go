@@ -15,6 +15,14 @@ import (
 )
 
 func TestPlaneBootstrapAndLocalMessaging(t *testing.T) {
+	t.Run("with a RAM store", func(t *testing.T) {
+		testLocalMessaging(t, mgmt.Config{StoreDir: t.TempDir(), RAMStoreSize: 8 * 1024 * 1024}, true)
+	})
+	t.Run("without JetStream", func(t *testing.T) { testLocalMessaging(t, mgmt.Config{}, false) })
+}
+
+func testLocalMessaging(t *testing.T, cfg mgmt.Config, jetStream bool) {
+	t.Helper()
 	pb := auth.NewPolicy().DenySystem()
 	pb.Capability("beat.publish").Publish("kyanite.{domain}.{device}.beat")
 	pb.Capability("beat.collect").Subscribe("kyanite.{domain}.{device}.beat")
@@ -23,17 +31,15 @@ func TestPlaneBootstrapAndLocalMessaging(t *testing.T) {
 		t.Fatalf("policy build: %v", err)
 	}
 
-	plane, err := mgmt.Start(mgmt.Config{
-		Domain:       "r1",
-		Device:       "n1",
-		Policy:       policy,
-		StoreDir:     t.TempDir(),
-		RAMStoreSize: 8 * 1024 * 1024,
-	})
+	cfg.Domain, cfg.Device, cfg.Policy = "r1", "n1", policy
+	plane, err := mgmt.Start(cfg)
 	if err != nil {
 		t.Fatalf("mgmt.Start: %v", err)
 	}
 	t.Cleanup(func() { plane.Server().Shutdown() })
+	if got := plane.Server().JetStreamEnabled(); got != jetStream {
+		t.Errorf("JetStreamEnabled = %v, want %v", got, jetStream)
+	}
 
 	collector, err := plane.ConnectLocal("collector", "beat.collect")
 	if err != nil {
@@ -69,6 +75,16 @@ func TestPlaneBootstrapAndLocalMessaging(t *testing.T) {
 func TestStartRequiresPolicy(t *testing.T) {
 	if _, err := mgmt.Start(mgmt.Config{}); err == nil {
 		t.Fatal("expected error without policy")
+	}
+}
+
+func TestStartRejectsStoreWithoutDirectory(t *testing.T) {
+	policy, err := auth.NewPolicy().DenySystem().Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgmt.Start(mgmt.Config{Policy: policy, RAMStoreSize: 1 << 20}); err == nil {
+		t.Fatal("expected error for a RAM store without a directory")
 	}
 }
 
