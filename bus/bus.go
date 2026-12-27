@@ -131,6 +131,14 @@ func Connect(opts Options) (*Conn, error) {
 				slog.Warn("bus: connection closed", "name", nc.Opts.Name, "err", err)
 			}
 		}),
+		// The default prints to stderr.
+		nats.ErrorHandler(func(nc *nats.Conn, sub *nats.Subscription, err error) {
+			attrs := []any{"name", nc.Opts.Name, "err", err}
+			if sub != nil {
+				attrs = append(attrs, "subject", sub.Subject)
+			}
+			slog.Warn("bus: error", attrs...)
+		}),
 	}
 	if opts.MaxReconnects < 0 {
 		// By default the second refusal in a row closes the connection.

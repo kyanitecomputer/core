@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 
@@ -80,7 +81,7 @@ func provision(store CertStore, hosts []string, mldsa bool) ([]tls.Certificate, 
 		return nil, fmt.Errorf("webui: %w", res.SaveErr)
 	}
 	if res.SaveErr != nil {
-		println("[web] WARNING: could not persist TLS cert:", res.SaveErr.Error())
+		slog.Warn("webui: could not persist TLS certificate", "err", res.SaveErr)
 	}
 	return certs, nil
 }

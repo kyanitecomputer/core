@@ -74,6 +74,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"time"
 
@@ -204,7 +205,7 @@ func (s *Server) ListenAndServe(ctx context.Context, port uint16) error {
 	if err != nil {
 		return fmt.Errorf("sshd: %w", err)
 	}
-	println("[ssh] listening on port", int(port))
+	slog.Info("ssh: listening", "port", port)
 	defer context.AfterFunc(ctx, func() { _ = ln.Close() })()
 	s.serve(ln)
 	return ctx.Err()
@@ -220,12 +221,12 @@ func (s *Server) serve(ln net.Listener) {
 			return
 		}
 		if err != nil {
-			println("[ssh] accept error:", err.Error())
+			slog.Warn("ssh: accept", "err", err)
 			continue
 		}
 		if !s.admit() {
 			if !refusing { // Once, as refused clients come back at will.
-				println("[ssh] too many connections, refusing", conn.RemoteAddr().String())
+				slog.Warn("ssh: too many connections, refusing", "client", conn.RemoteAddr())
 			}
 			refusing = true
 			_ = conn.Close()
@@ -312,14 +313,14 @@ func (s *Server) handleConn(c net.Conn) {
 	defer c.Close()
 	sshConn, chans, reqs, err := s.login(c)
 	if err != nil {
-		println("[ssh] handshake error:", err.Error())
+		slog.Warn("ssh: handshake", "client", c.RemoteAddr(), "err", err)
 		return
 	}
 	defer sshConn.Close()
 	done := make(chan struct{})
 	defer close(done)
 	go s.watch(c, sshConn, done)
-	println("[ssh] connection from", sshConn.RemoteAddr().String(), "user:", string(sshConn.User()))
+	slog.Info("ssh: connection", "client", sshConn.RemoteAddr(), "user", sshConn.User())
 
 	// Discard global requests (keepalive etc.).
 	go gossh.DiscardRequests(reqs)
@@ -333,7 +334,7 @@ func (s *Server) handleConn(c net.Conn) {
 		}
 		ch, requests, err := newChan.Accept()
 		if err != nil {
-			println("[ssh] channel accept error:", err.Error())
+			slog.Warn("ssh: channel accept", "err", err)
 			return
 		}
 		go s.handleSession(ch, requests)

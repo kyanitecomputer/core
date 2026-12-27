@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"log/slog"
 
 	gossh "golang.org/x/crypto/ssh"
 )
@@ -102,10 +103,10 @@ func loadOrGenHostKey(store KeyStore, algo string) (gossh.Signer, error) {
 			return nil, fmt.Errorf("%s: marshal: %w", algo, err)
 		}
 		if err := store.Set(kind.slot, raw); err != nil {
-			println("[ssh] WARNING: could not persist host key:", err.Error())
+			slog.Warn("ssh: could not persist host key", "algorithm", algo, "err", err)
 			// Continue with the in-memory key; it is regenerated next boot.
 		}
-		println("[ssh] generated new", algo, "host key")
+		slog.Info("ssh: generated new host key", "algorithm", algo)
 	} else if key, err = kind.parse(raw); err != nil {
 		return nil, fmt.Errorf("%s: stored host key: %w", algo, err)
 	}
@@ -113,6 +114,6 @@ func loadOrGenHostKey(store KeyStore, algo string) (gossh.Signer, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: signer: %w", algo, err)
 	}
-	println("[ssh] host key", algo, "fingerprint:", gossh.FingerprintSHA256(signer.PublicKey()))
+	slog.Info("ssh: host key", "algorithm", algo, "fingerprint", gossh.FingerprintSHA256(signer.PublicKey()))
 	return signer, nil
 }
