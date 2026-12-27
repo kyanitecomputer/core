@@ -80,8 +80,9 @@ type Config struct {
 	Prompt string
 	// Banner, if non-empty, is printed once when the console starts.
 	Banner string
-	// Reset, if non-nil, is invoked by the built-in "reboot" command. It is
-	// expected not to return; if it does, the console reports the anomaly.
+	// Reset is invoked by the built-in "reboot" command, which only exists
+	// with it. It is expected not to return; if it does, the console reports
+	// the anomaly.
 	Reset func()
 	// Commands are the caller-supplied commands. Names must not collide with
 	// the built-ins ("help", "?", "reboot"); colliding entries are ignored.
@@ -125,7 +126,10 @@ func New(cfg Config) *Shell {
 		}
 		s.cmds[c.Name] = c
 	}
-	s.names = append(s.names, "help", "reboot")
+	s.names = append(s.names, "help")
+	if s.reset != nil {
+		s.names = append(s.names, "reboot")
+	}
 	for n := range s.cmds {
 		s.names = append(s.names, n)
 	}
@@ -313,10 +317,10 @@ func (s *Shell) dispatch(input string) {
 	cmd := parts[0]
 	args := parts[1:]
 
-	switch cmd {
-	case "help", "?":
+	switch {
+	case cmd == "help" || cmd == "?":
 		s.cmdHelp()
-	case "reboot":
+	case cmd == "reboot" && s.reset != nil:
 		s.cmdReboot()
 	default:
 		c, ok := s.cmds[cmd]
@@ -357,10 +361,6 @@ func (s *Shell) cmdHelp() {
 }
 
 func (s *Shell) cmdReboot() {
-	if s.reset == nil {
-		s.writeln("[console] no reset function configured — power cycle manually")
-		return
-	}
 	s.writeln("Rebooting...")
 	time.Sleep(100 * time.Millisecond)
 	s.reset()
