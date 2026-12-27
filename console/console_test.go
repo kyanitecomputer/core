@@ -59,7 +59,7 @@ func TestUnknownCommand(t *testing.T) {
 }
 
 func TestHelpListsCommands(t *testing.T) {
-	out := runInput(Config{Commands: []Command{echoCmd()}}, "help\n")
+	out := runInput(Config{Commands: []Command{echoCmd()}, Reset: func() {}}, "help\n")
 	for _, want := range []string{"echo", "echo arguments", "help", "reboot"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("help output missing %q: %q", want, out)
@@ -89,10 +89,10 @@ func TestRebootInvokesReset(t *testing.T) {
 	}
 }
 
-func TestRebootNoResetConfigured(t *testing.T) {
-	out := runInput(Config{}, "reboot\n")
-	if !strings.Contains(out, "no reset function") {
-		t.Fatalf("expected no-reset message in %q", out)
+func TestNoRebootWithoutReset(t *testing.T) {
+	out := runInput(Config{}, "help\nreboot\n")
+	if strings.Contains(out, "restart the device") || !strings.Contains(out, `unknown command: "reboot"`) {
+		t.Fatalf("reboot is offered although nothing can carry it out: %q", out)
 	}
 }
 
