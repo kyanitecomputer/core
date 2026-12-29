@@ -95,8 +95,15 @@ type KeyStore interface {
 }
 
 // ShellFunc is called with the accepted SSH channel to run an interactive
-// session.  It should block until the session ends.
+// session.  It should block until the session ends.  rw is a [*Session].
 type ShellFunc func(rw io.ReadWriter)
+
+// Session is the channel of one interactive session, and whose it is.
+type Session struct {
+	io.ReadWriter
+	// User is the account that logged in.
+	User string
+}
 
 // Server is the SSH management server.
 type Server struct {
@@ -337,13 +344,14 @@ func (s *Server) handleConn(c net.Conn) {
 			slog.Warn("ssh: channel accept", "err", err)
 			return
 		}
-		go s.handleSession(ch, requests)
+		go s.handleSession(ch, requests, sshConn.User())
 	}
 }
 
 // handleSession services one SSH "session" channel.  It processes channel
-// requests (pty-req, shell, exec) and runs the shell for interactive sessions.
-func (s *Server) handleSession(ch gossh.Channel, reqs <-chan *gossh.Request) {
+// requests (pty-req, shell, exec) and runs the shell for interactive sessions of
+// user.
+func (s *Server) handleSession(ch gossh.Channel, reqs <-chan *gossh.Request, user string) {
 	defer ch.Close()
 
 	// Reply errors are ignored: a dead connection also closes reqs.
@@ -362,7 +370,7 @@ func (s *Server) handleSession(ch gossh.Channel, reqs <-chan *gossh.Request) {
 				_ = req.Reply(true, nil)
 			}
 			// Run the shell; this blocks until the session ends.
-			s.shellFn(ch)
+			s.shellFn(&Session{ReadWriter: ch, User: user})
 			return
 
 		case "exec":
@@ -371,7 +379,7 @@ func (s *Server) handleSession(ch gossh.Channel, reqs <-chan *gossh.Request) {
 			if req.WantReply {
 				_ = req.Reply(true, nil)
 			}
-			s.shellFn(ch)
+			s.shellFn(&Session{ReadWriter: ch, User: user})
 			return
 
 		case "window-change":

@@ -370,3 +370,18 @@ func TestMaxConns(t *testing.T) {
 		login(t, l.dial(t))
 	})
 }
+
+// TestSessionUser checks that a shell can tell whose session it is.
+func TestSessionUser(t *testing.T) {
+	who := make(chan string, 1)
+	shell := func(rw io.ReadWriter) {
+		who <- rw.(*Session).User
+		echo(rw)
+	}
+	testServer(t, DefaultConfig(), shell, func(t *testing.T, l *memListener) {
+		checkEcho(t, login(t, l.dial(t)))
+		if got := <-who; got != "admin" {
+			t.Errorf("user = %q, want admin", got)
+		}
+	})
+}
