@@ -72,6 +72,53 @@ func testLocalMessaging(t *testing.T, cfg mgmt.Config, jetStream bool) {
 	}
 }
 
+// TestNoCapability: an actor that only listens, or has no capability at all, may
+// publish nothing.
+func TestNoCapability(t *testing.T) {
+	pb := auth.NewPolicy().DenySystem()
+	pb.Capability("listen").Subscribe("kyanite.{domain}.{device}.>")
+	policy, err := pb.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plane, err := mgmt.Start(mgmt.Config{Domain: "r1", Device: "n1", Policy: policy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { plane.Server().Shutdown() })
+	listener, err := plane.ConnectLocal("listener", "listen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(listener.Close)
+	got := make(chan string, 3)
+	if _, err := listener.Subscribe("kyanite.r1.n1.>", func(m *nats.Msg) { got <- m.Subject }); err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.NATS().Flush(); err != nil {
+		t.Fatal(err)
+	}
+	nobody, err := plane.ConnectLocal("nobody")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(nobody.Close)
+	for _, c := range []*bus.Conn{listener, nobody} {
+		if err := c.Publish("kyanite.r1.n1.beat", nil); err != nil {
+			t.Fatal(err)
+		}
+		// What was sent before the answer to a flush has been delivered.
+		if err := errors.Join(c.NATS().Flush(), listener.NATS().Flush()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case s := <-got:
+		t.Errorf("a message on %s got through", s)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
 func TestStartRequiresPolicy(t *testing.T) {
 	if _, err := mgmt.Start(mgmt.Config{}); err == nil {
 		t.Fatal("expected error without policy")
