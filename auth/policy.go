@@ -63,6 +63,9 @@ type Principal struct {
 // principals when DenySystem is set.
 const sysSubject = "$SYS.>"
 
+// everything matches all subjects.
+const everything = ">"
+
 // capBuild accumulates one capability's templates during building.
 type capBuild struct {
 	pubAllow []string
@@ -183,6 +186,13 @@ func (p *Policy) Compile(pr Principal) (Permissions, error) {
 	}
 	if pr.InboxPrefix != "" {
 		perm.SubAllow = appendUnique(perm.SubAllow, pr.InboxPrefix+".>")
+	}
+	// NATS takes an empty list for no limit.
+	if len(perm.PubAllow) == 0 {
+		perm.PubDeny = appendUnique(perm.PubDeny, everything)
+	}
+	if len(perm.SubAllow) == 0 {
+		perm.SubDeny = appendUnique(perm.SubDeny, everything)
 	}
 	if p.denySys {
 		perm.PubDeny = appendUnique(perm.PubDeny, sysSubject)
